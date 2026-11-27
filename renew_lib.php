@@ -14,6 +14,7 @@
 
 require_once __DIR__ . '/config_store.php';
 
+const RENEW_SLIP_WINDOW = 2 * 3600;  // รูปที่ส่งหลังกด "กดต่ออายุ" ไม่เกิน 2 ชม. (รูปแรก) = สลิปค่าต่อเมล · เกินนี้ถือเป็นสลิปทั่วไป
 const RENEW_QR_TTL      = 15 * 60;   // QR ใช้ได้ 15 นาที
 const RENEW_SLIP_GRACE  = 15 * 60;   // ส่งสลิปได้ถึง 15 นาทีหลัง QR หมดอายุ (โอนทันแต่ส่งช้า)
 const RENEW_MAX_ATTEMPT = 5;         // ส่งสลิปผิดได้กี่ครั้งต่อ 1 QR
@@ -729,10 +730,10 @@ function renew_pending_payment($line_user_id) {
     return $st->fetch() ?: null;
 }
 
-// รายการที่ลูกค้าส่งสลิปแล้ว รอแอดมินตรวจ (ลูกค้าส่งรูปซ้ำ/ส่งสลิปใหม่)
-function renew_slip_payment($line_user_id) {
-    $st = renew_db()->prepare("SELECT * FROM renew_payments WHERE line_user_id = ? AND status = 'slip' ORDER BY created_at DESC LIMIT 1");
-    $st->execute([$line_user_id]);
+// รายการที่รูปจากลูกค้าจะถูกนับเป็น "สลิปค่าต่อเมล": รอจ่ายอยู่ + กดต่ออายุมาไม่เกิน RENEW_SLIP_WINDOW
+function renew_slip_target($line_user_id) {
+    $st = renew_db()->prepare("SELECT * FROM renew_payments WHERE line_user_id = ? AND status = 'pending' AND expires_at > ? AND created_at > ? ORDER BY created_at DESC LIMIT 1");
+    $st->execute([$line_user_id, time() - RENEW_SLIP_GRACE, time() - RENEW_SLIP_WINDOW]);
     return $st->fetch() ?: null;
 }
 

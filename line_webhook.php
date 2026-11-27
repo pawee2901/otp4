@@ -218,9 +218,10 @@ function renew_handle_event($ev) {
 
     // ---------- รูปสลิป ----------
     if (($msg['type'] ?? '') === 'image') {
-        // รายการรอจ่าย หรือส่งสลิปไปแล้ว (ส่งรูปซ้ำ/ส่งใหม่) → ระบบรับไว้ให้แอดมินตรวจ ไม่ส่งต่อให้บริการตรวจสลิปอื่น
-        $pay = renew_pending_payment($uid) ?: renew_slip_payment($uid);
-        if (!$pay) return false; // ไม่มีรายการรอจ่าย = รูปทั่วไป/สลิปซื้อของปกติ → ส่งต่อให้บริการเดิม
+        // นับเป็นสลิปค่าต่อเมลเฉพาะรูปแรกหลังลูกค้ากด "กดต่ออายุ" ไม่เกิน 2 ชม. → ระบบรับไว้ให้แอดมินตรวจ
+        // รูปอื่นทั้งหมด (สลิปซื้อของปกติ / ส่งรูปเพิ่ม / กดต่ออายุไว้นานแล้ว) → ไม่ตอบ ส่งต่อให้บริการเดิม (เช่น Slip2Go)
+        $pay = renew_slip_target($uid);
+        if (!$pay) return false;
         renew_mark_slip_received($pay);
         $img = line_content((string)($msg['id'] ?? ''));
         if ($img !== null) renew_save_slip($pay['id'], $img);
