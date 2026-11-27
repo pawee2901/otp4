@@ -225,8 +225,9 @@ function renew_handle_event($ev) {
         renew_mark_slip_received($pay);
         $img = line_content((string)($msg['id'] ?? ''));
         if ($img !== null) renew_save_slip($pay['id'], $img);
-        line_reply($reply, [line_text(renew_msg('msg_slip_received', renew_msg_vars(renew_get($pay['renewal_id']) ?: [], ['amount' => renew_baht($pay['amount'])])))]);
-        return true;
+        // ไม่ตอบลูกค้า (ไม่มีข้อความ "รอแอดมินอนุมัติ") · ส่งต่อให้บริการเดิม (เช่น Slip2Go) ทำงานในแชทตามปกติ
+        // แอดมินเห็นสลิปในหลังบ้าน แล้วกด "ยืนยันรับเงิน" → ระบบแจ้งลูกค้าว่าต่ออายุแล้ว
+        return false;
     }
 
     if (($msg['type'] ?? '') !== 'text') return false;
