@@ -675,7 +675,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $file = $_FILES['logo'];
         if ($file['error'] !== UPLOAD_ERR_OK) {
             http_response_code(400);
-            echo json_encode(['success' => false, 'message' => 'อัปโหลดล้มเหลว']);
+            $too_big = in_array($file['error'], [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true);
+            echo json_encode(['success' => false, 'message' => $too_big ? 'รูปใหญ่เกินไป กรุณาใช้รูปที่เล็กกว่านี้' : 'อัปโหลดล้มเหลว (รหัส ' . (int)$file['error'] . ')']);
             exit;
         }
 
@@ -2209,7 +2210,7 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
             formData.append('bg_color', bg_color);
             formData.append('border_color', border_color);
             formData.append('logo_path', logo_path);
-            if (logoFile) formData.append('logo', logoFile);
+            if (logoFile) formData.append('logo', await shrinkLogo(logoFile));
 
             try {
                 const res = await fetch('admin.php?action=save_app', { method: 'POST', body: formData });
@@ -2470,9 +2471,35 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
         }
 
         // --- Logo & Settings Update ---
+        // ย่อรูปโลโก้ในเครื่องก่อนส่ง (รูปจากมือถือมักใหญ่เกิน 400KB ที่ระบบรับได้)
+        // GIF เล็กอยู่แล้วส่งตามเดิม (เก็บภาพเคลื่อนไหว) · อื่น ๆ ย่อด้านยาวสุด 512px → WebP/PNG (เก็บพื้นใส)
+        async function shrinkLogo(file, max = 512) {
+            if (!file || !file.type.startsWith('image/')) return file;
+            if ((file.type === 'image/gif' || file.type === 'image/svg+xml') && file.size <= 390 * 1024) return file;
+            try {
+                const url = URL.createObjectURL(file);
+                const img = await new Promise((ok, bad) => { const i = new Image(); i.onload = () => ok(i); i.onerror = bad; i.src = url; });
+                URL.revokeObjectURL(url);
+                const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+                const c = document.createElement('canvas');
+                c.width = Math.max(1, Math.round(img.naturalWidth * k)); c.height = Math.max(1, Math.round(img.naturalHeight * k));
+                c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+                const toBlob = (type, q) => new Promise(ok => c.toBlob(ok, type, q));
+                let blob = await toBlob('image/webp', 0.9);
+                let ext = 'webp';
+                if (!blob || blob.type !== 'image/webp') { blob = await toBlob('image/png'); ext = 'png'; }
+                if (blob.size > 390 * 1024) { blob = await toBlob('image/jpeg', 0.85); ext = 'jpg'; }
+                if (blob.size >= file.size && file.size <= 390 * 1024) return file; // ของเดิมเล็กกว่า
+                return new File([blob], 'logo.' + ext, { type: blob.type });
+            } catch (e) {
+                return file;
+            }
+        }
+
         async function uploadLogoFile() {
             const logoFileInput = document.getElementById('logoFileInput');
-            const file = logoFileInput.files[0];
+            const file = await shrinkLogo(logoFileInput.files[0]);
+            logoFileInput.value = '';
             if (!file) return;
 
             const formData = new FormData();
@@ -2483,8 +2510,10 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
                 const data = await res.json();
                 if (data.success) {
                     showNotification('อัปโหลดโลโก้สำเร็จ!');
-                    document.getElementById('dashboardLogoPreview').src = `${data.logo_path}?t=${Date.now()}`;
-                    document.getElementById('headerLogo').src = `${data.logo_path}?t=${Date.now()}`;
+                    // logo_path เป็น data URI → ห้ามต่อ ?t= ท้าย (รูปจะเสีย)
+                    const src = data.logo_path.startsWith('data:') ? data.logo_path : `${data.logo_path}?t=${Date.now()}`;
+                    document.getElementById('dashboardLogoPreview').src = src;
+                    document.getElementById('headerLogo').src = src;
                 } else {
                     alert(data.message || 'อัปโหลดรูปไม่สำเร็จ');
                 }
