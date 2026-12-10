@@ -9,7 +9,10 @@ try {
 }
 
 // โลโก้ร้าน Monali (ถ้าไม่มีไฟล์ ใช้โลโก้ที่ตั้งไว้ในหน้า Admin แทน)
-$shop_logo = file_exists(__DIR__ . '/static/monali_logo.jpg') ? '/static/monali_logo.jpg' : ($config['logo_path'] ?? '/static/logo.jpg');
+// โลโก้ที่อัปโหลดในหน้าแอดมิน (เก็บเป็น data URI) มาก่อน · ยังไม่เคยอัปโหลด → ใช้โลโก้ร้านใน static
+$uploaded_logo = (string)($config['logo_path'] ?? '');
+$shop_logo = strpos($uploaded_logo, 'data:image/') === 0 ? $uploaded_logo
+    : (file_exists(__DIR__ . '/static/monali_logo.jpg') ? '/static/monali_logo.jpg' : ($uploaded_logo !== '' ? $uploaded_logo : '/static/logo.jpg'));
 
 // เพลงพื้นหลัง (YouTube) + ตัวโหลด ที่ตั้งค่าในหน้า Admin
 $bg_music   = parse_youtube_url($config['bg_music_url'] ?? '');

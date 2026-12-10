@@ -990,7 +990,7 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
         <div class="max-w-6xl mx-auto px-3 md:px-6 py-2.5 flex items-center gap-3">
             <div class="flex items-center gap-3 min-w-0 flex-1 md:flex-none">
                 <div class="relative flex-shrink-0">
-                    <img src="/static/monali_logo.jpg" id="headerLogo" alt="" class="w-10 h-10 rounded-full object-cover border-2 border-white shadow-sm">
+                    <img src="<?php echo htmlspecialchars(strpos((string)($config['logo_path'] ?? ''), 'data:image/') === 0 ? $config['logo_path'] : '/static/monali_logo.jpg'); ?>" id="headerLogo" alt="" class="w-10 h-10 rounded-full object-cover border-2 border-white shadow-sm">
                     <div class="absolute -bottom-0.5 -right-0.5 bg-purple-600 text-white w-4 h-4 rounded-full flex items-center justify-center text-[7px]"><i class="fa-solid fa-gear"></i></div>
                 </div>
                 <div class="min-w-0">
