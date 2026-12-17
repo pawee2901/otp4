@@ -4,6 +4,7 @@ session_start();
 // การตั้งค่าทั้งหมดเก็บใน MySQL ผ่าน config_store.php (เดิมเก็บเป็นไฟล์ config.json)
 require_once __DIR__ . '/config_store.php';
 require_once __DIR__ . '/otp_quota.php';
+require_once __DIR__ . '/otp_screens.php';
 $config_path = __DIR__ . '/config.json'; // เก็บชื่อตัวแปรไว้เผื่อโค้ดจุดอื่นอ้างอิง (ไม่ได้ใช้อ่าน/เขียนไฟล์แล้ว)
 
 try {
@@ -229,7 +230,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!empty($id) && isset($config['imap_emails']) && is_array($config['imap_emails'])) {
             foreach ($config['imap_emails'] as $item) {
                 if ($item['id'] !== $id && $item['email'] !== $id) continue;
-                try { otp_quota_delete($item['email']); } catch (Throwable $e) { error_log('[otp_quota] ' . $e->getMessage()); }
+                try { otp_screens_delete_all($item['email']); otp_quota_delete($item['email']); } catch (Throwable $e) { error_log('[otp_quota] ' . $e->getMessage()); }
             }
             $config['imap_emails'] = array_values(array_filter($config['imap_emails'], function($item) use ($id) {
                 return $item['id'] !== $id && $item['email'] !== $id;
@@ -322,14 +323,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
         $n = 0;
+        $split = split_email_count($config, $ids);
+        if ($split === count($ids)) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'อีเมลที่เลือกแยกจอไว้แล้ว ให้ตั้งรหัสที่ปุ่ม "แยกจอ" ของอีเมลนั้นค่ะ']);
+            exit;
+        }
         foreach (($config['imap_emails'] ?? []) as $idx => $item) {
-            if (in_array((string)($item['id'] ?? ''), $ids, true)) {
+            if (in_array((string)($item['id'] ?? ''), $ids, true) && !email_is_split($item['email'])) {
                 $config['imap_emails'][$idx]['access_pin'] = $pin;
                 $n++;
             }
         }
         if ($n > 0 && save_config($config)) {
-            echo json_encode(['success' => true, 'message' => "ตั้งรหัส $pin ให้ $n อีเมลเรียบร้อยแล้ว"]);
+            echo json_encode(['success' => true, 'message' => "ตั้งรหัส $pin ให้ $n อีเมลเรียบร้อยแล้ว" . ($split ? " (ข้าม $split อีเมลที่แยกจอไว้)" : '')]);
         } else {
             http_response_code(400);
             echo json_encode(['success' => false, 'message' => 'บันทึกไม่สำเร็จ']);
@@ -349,13 +356,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
         try {
-            $n = 0;
+            $n = $split = 0;
             foreach (($config['imap_emails'] ?? []) as $item) {
                 if (!in_array((string)($item['id'] ?? ''), $ids, true)) continue;
+                if (email_is_split($item['email'])) { $split++; continue; }
                 otp_quota_set($item['email'], $max, $period);
                 $n++;
             }
-            echo json_encode(['success' => $n > 0, 'message' => $n === 0 ? 'ไม่พบอีเมลนี้' : ($max === 0 ? "ยกเลิกการจำกัดแล้ว $n อีเมล" : "จำกัดรับ OTP $max ครั้ง ให้ $n อีเมลแล้ว")]);
+            echo json_encode(['success' => $n > 0, 'message' => $n === 0 ? ($split ? 'อีเมลที่เลือกแยกจอไว้แล้ว ให้ตั้งจำนวนที่ปุ่ม "แยกจอ" ของอีเมลนั้นค่ะ' : 'ไม่พบอีเมลนี้') : ($max === 0 ? "ยกเลิกการจำกัดแล้ว $n อีเมล" : "จำกัดรับ OTP $max ครั้ง ให้ $n อีเมลแล้ว") . ($split ? " (ข้าม $split อีเมลที่แยกจอไว้)" : '')]);
         } catch (Throwable $e) {
             error_log('[otp_quota] ' . $e->getMessage());
             http_response_code(500);
@@ -391,6 +399,49 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             error_log('[otp_quota] ' . $e->getMessage());
             http_response_code(500);
             echo json_encode(['success' => false, 'message' => 'รี OTP ไม่สำเร็จ ลองใหม่อีกครั้งค่ะ']);
+        }
+        exit;
+    }
+
+    // --- Action: แยกจอ (ดู otp_screens.php) ---
+    if (in_array($action, ['screens_list', 'screen_save', 'screen_toggle', 'screen_reset', 'screen_delete'], true)) {
+        header('Content-Type: application/json');
+        $fail = function ($msg, $code = 400) {
+            http_response_code($code);
+            echo json_encode(['success' => false, 'message' => $msg]);
+            exit;
+        };
+        $item = null;
+        foreach (($config['imap_emails'] ?? []) as $it) {
+            if ((string)($it['id'] ?? '') === (string)($_POST['id'] ?? '')) { $item = $it; break; }
+        }
+        if (!$item) $fail('ไม่พบอีเมลนี้', 404);
+        $sid = (string)($_POST['screen_id'] ?? '');
+        try {
+            $out = ['success' => true];
+            if ($action === 'screen_save') {
+                $pin = (string)($_POST['pin'] ?? '');
+                $max = (string)($_POST['max_count'] ?? '');
+                $period = (string)($_POST['period'] ?? '');
+                if (!preg_match('/^[0-9]{4}$/D', $pin)) $fail('รหัสของจอต้องเป็นตัวเลข 4 หลักค่ะ');
+                if (!preg_match('/^[0-9]{1,4}$/D', $max) || !isset(OTP_PERIODS[$period])) $fail('กรุณาใส่จำนวนครั้ง 0–9999 ค่ะ (0 = ไม่จำกัด)');
+                $label = mb_substr(trim((string)($_POST['label'] ?? '')), 0, 40);
+                $err = otp_screen_save($item['email'], $sid, $label, $pin, (int)$max, $period, (string)($item['access_pin'] ?? ''));
+                if ($err !== '') $fail($err);
+            } elseif ($action !== 'screens_list') {
+                if (!otp_screen_get($item['email'], $sid)) $fail('ไม่พบจอนี้ (อาจถูกลบไปแล้ว)', 404);
+                if ($action === 'screen_toggle') otp_screen_active($sid, ($_POST['active'] ?? '') === '1');
+                if ($action === 'screen_reset') $out['pin'] = otp_screen_reset($item['email'], $sid);
+                if ($action === 'screen_delete') otp_screen_delete($sid);
+            }
+            $main = otp_quota_get($item['email']);
+            echo json_encode($out + [
+                'screens' => otp_screens_list($item['email']), 'main_pin' => (string)($item['access_pin'] ?? ''),
+                'main_limit' => $main['limit'] ?? 0, 'main_period' => $main['period'] ?? 'total',
+            ]);
+        } catch (Throwable $e) {
+            error_log('[otp_screens] ' . $e->getMessage());
+            $fail('บันทึกไม่สำเร็จ ลองใหม่อีกครั้งค่ะ', 500);
         }
         exit;
     }
@@ -925,6 +976,23 @@ function admin_app_options($apps) {
     return $opts;
 }
 
+// จำนวนครั้ง + จอของทุกอีเมล (อ่านฐานข้อมูลครั้งเดียวต่อหน้า)
+function admin_quotas() {
+    static $q = null;
+    if ($q === null) {
+        try { $q = otp_quota_all(); } catch (Throwable $e) { error_log('[otp_quota] ' . $e->getMessage()); $q = []; }
+    }
+    return $q;
+}
+
+function admin_email_screens($email) {
+    static $all = null;
+    if ($all === null) {
+        try { $all = otp_screens_all(admin_quotas()); } catch (Throwable $e) { error_log('[otp_screens] ' . $e->getMessage()); $all = []; }
+    }
+    return $all[strtolower($email)] ?? [];
+}
+
 function admin_email_type($item) {
     $prov = $item['provider'] ?? '';
     if ($prov === 'maily') return 'maily';
@@ -933,11 +1001,9 @@ function admin_email_type($item) {
 }
 
 function render_admin_email_card($item, $app_options, $is_ms) {
-    static $quotas = null;
-    if ($quotas === null) {
-        try { $quotas = otp_quota_all(); } catch (Throwable $e) { error_log('[otp_quota] ' . $e->getMessage()); $quotas = []; }
-    }
-    $quota = $quotas[strtolower($item['email'] ?? '')] ?? null;
+    $quota = admin_quotas()[strtolower($item['email'] ?? '')] ?? null;
+    $screens = admin_email_screens($item['email'] ?? '');
+    $screens_full = count(array_filter($screens, function ($s) { return $s['limit'] > 0 && $s['used'] >= $s['limit']; }));
     $quota_full = $quota && $quota['used'] >= $quota['limit'];
     $id      = htmlspecialchars($item['id'] ?? '');
     $email   = htmlspecialchars($item['email'] ?? '');
@@ -956,7 +1022,7 @@ function render_admin_email_card($item, $app_options, $is_ms) {
     [$ic, $ic_cls] = $icons[$type];
     ob_start(); ?>
     <div class="email-card rounded-2xl p-3 space-y-2.5 border transition-all <?php echo $active ? 'bg-white border-gray-200/80' : 'bg-rose-50/50 border-rose-200/70'; ?>"
-         data-email="<?php echo htmlspecialchars(strtolower($item['email'] ?? '')); ?>" data-app="<?php echo htmlspecialchars($app_id); ?>" data-type="<?php echo $type; ?>" data-domain="<?php echo htmlspecialchars(strtolower(substr(strrchr($item['email'] ?? '', '@') ?: '', 1))); ?>" data-haspin="<?php echo $pin !== '' ? '1' : '0'; ?>">
+         data-email="<?php echo htmlspecialchars(strtolower($item['email'] ?? '')); ?>" data-app="<?php echo htmlspecialchars($app_id); ?>" data-type="<?php echo $type; ?>" data-domain="<?php echo htmlspecialchars(strtolower(substr(strrchr($item['email'] ?? '', '@') ?: '', 1))); ?>" data-haspin="<?php echo $pin !== '' || $screens ? '1' : '0'; ?>">
         <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0">
                 <input type="checkbox" class="email-select w-4 h-4 accent-purple-600 cursor-pointer flex-shrink-0" value="<?php echo $id; ?>" onchange="updateBulkBar()" title="เลือกเพื่อตั้งรหัสพร้อมกันหลายอีเมล">
@@ -985,6 +1051,7 @@ function render_admin_email_card($item, $app_options, $is_ms) {
         </a>
         <?php endif; ?>
         <div class="flex flex-wrap items-center gap-1.5">
+            <?php if (!$screens): // แยกจอแล้ว รหัส + จำนวนครั้งอยู่ที่แต่ละจอ ?>
             <button type="button" onclick="editEmailPin('<?php echo $id; ?>', '<?php echo $email; ?>', '<?php echo htmlspecialchars($pin); ?>')" title="รหัส 4 หลักที่ลูกค้าต้องกรอกก่อนกดขอรหัส"
                     class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg border <?php echo $pin !== '' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-500 text-white border-rose-500 hover:bg-rose-600'; ?>">
                 <i class="fa-solid fa-key"></i><span><?php echo $pin !== '' ? 'รหัส ' . htmlspecialchars($pin) : 'ตั้งรหัส 4 หลัก'; ?></span>
@@ -1002,6 +1069,12 @@ function render_admin_email_card($item, $app_options, $is_ms) {
                 <i class="fa-solid fa-rotate"></i><span>รี OTP</span>
             </button>
             <?php endif; ?>
+            <?php endif; ?>
+            <button type="button" onclick="openScreens('<?php echo $id; ?>', '<?php echo $email; ?>')" title="1 อีเมลขายหลายคน: แต่ละจอมีรหัส 4 หลักและจำนวนครั้งของตัวเอง"
+                    class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg border <?php echo $screens ? 'bg-purple-50 text-purple-700 border-purple-200' : 'bg-white text-gray-500 border-gray-200'; ?>">
+                <i class="fa-solid fa-tv"></i><span><?php echo $screens ? 'แยก ' . count($screens) . ' จอ' : 'แยกจอ'; ?></span><?php if ($screens_full): ?><span class="text-rose-600">· ครบแล้ว <?php echo $screens_full; ?></span><?php endif; ?>
+
+            </button>
             <select onchange="setEmailApp('<?php echo $id; ?>', this.value)" title="หมวดของอีเมลนี้ (ใช้แยกดูอีเมลตามแอป)"
                     class="text-[10px] font-bold px-2 py-1 rounded-lg border border-gray-200 bg-white text-gray-600 outline-none max-w-[140px]">
                 <?php foreach ($app_options as $opt_id => $opt_name): ?>
@@ -1194,7 +1267,7 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
                     $app_counts[$k] = ($app_counts[$k] ?? 0) + 1;
                     $dm = strtolower(substr(strrchr($ce['email'] ?? '', '@') ?: '', 1));
                     if ($dm !== '') $domain_counts[$dm] = ($domain_counts[$dm] ?? 0) + 1;
-                    if (($ce['access_pin'] ?? '') === '') $no_pin_count++;
+                    if (($ce['access_pin'] ?? '') === '' && !admin_email_screens($ce['email'] ?? '')) $no_pin_count++;
                 }
                 arsort($domain_counts);
             ?>
@@ -1920,6 +1993,26 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
         </div>
     </div>
 
+    <!-- MODAL: แยกจอ -->
+    <div id="screensModal" class="hidden fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-3" onclick="if(event.target===this)closeScreens()">
+        <div class="bg-white w-full max-w-md rounded-3xl shadow-xl p-5 flex flex-col gap-3 max-h-[92vh]">
+            <div class="flex items-start justify-between gap-3">
+                <div class="min-w-0">
+                    <h3 class="text-sm font-extrabold text-gray-900"><i class="fa-solid fa-tv text-purple-600 mr-1"></i>แยกจอ</h3>
+                    <p id="screensEmail" class="text-[11px] text-gray-400 break-all"></p>
+                </div>
+                <button type="button" onclick="closeScreens()" title="ปิด" class="w-8 h-8 flex-shrink-0 rounded-xl text-gray-400 hover:bg-gray-100"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <p id="screensHint"></p>
+            <div id="screensRows" class="space-y-2 overflow-y-auto min-h-0"></div>
+            <div class="rounded-2xl border border-dashed border-purple-300 p-3 space-y-2">
+                <p class="text-[11px] font-bold text-purple-700">เพิ่มจอใหม่</p>
+                <div id="screenNew"></div>
+            </div>
+            <p class="text-[10px] text-gray-400 leading-relaxed">จำนวนครั้ง 0 = ไม่จำกัด · "รี OTP" = เปลี่ยนรหัสใหม่ + นับใหม่จาก 0 เฉพาะจอนั้น จออื่นไม่กระทบ</p>
+        </div>
+    </div>
+
     <!-- MODAL: รี OTP -->
     <div id="otpResetModal" class="hidden fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
         <div class="bg-white w-full max-w-xs rounded-3xl shadow-xl p-6 space-y-4 text-center">
@@ -2230,6 +2323,138 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
         function copyOtpReset() {
             const text = `อีเมล: ${document.getElementById('otpResetEmail').innerText}\nรหัส 4 หลัก: ${document.getElementById('otpResetNewPin').innerText}`;
             navigator.clipboard.writeText(text).then(() => showNotification('คัดลอกแล้ว'), () => prompt('คัดลอกข้อความนี้', text));
+        }
+
+        // --- แยกจอ: 1 อีเมลหลายคน แต่ละจอมีรหัส + จำนวนครั้งของตัวเอง ---
+        let scrId = '', scrEmail = '', scrList = [], scrChanged = false, scrBusy = false;
+        const SCR_INP = 'rounded-lg border border-gray-200 px-2 py-1.5 text-xs outline-none focus:ring-2 focus:ring-purple-600';
+        function scrBtn(html, cls, fn, title) {
+            const b = document.createElement('button');
+            b.type = 'button'; b.innerHTML = html; b.title = title || '';
+            b.className = 'text-[11px] font-bold px-2.5 py-1.5 rounded-lg ' + cls;
+            b.onclick = fn;
+            return b;
+        }
+        async function scrPost(action, fields) {
+            if (scrBusy) return null;
+            const f = new FormData();
+            f.append('id', scrId);
+            Object.entries(fields || {}).forEach(([k, v]) => f.append(k, v));
+            scrBusy = true;
+            const data = await postOtpAction(action, f);
+            scrBusy = false;
+            if (data && action !== 'screens_list') scrChanged = true;
+            return data;
+        }
+        // ช่องกรอกของ 1 จอ (ใช้ทั้งจอเดิมและจอใหม่)
+        function scrFields(s, onChange) {
+            const el = document.createElement('div');
+            el.className = 'space-y-2';
+            el.innerHTML = `<div class="flex items-center gap-1.5">
+                    <input data-f="label" maxlength="40" aria-label="ชื่อจอ" class="${SCR_INP} flex-1 min-w-0 font-bold">
+                    <input data-f="pin" maxlength="4" inputmode="numeric" placeholder="4 หลัก" aria-label="รหัส 4 หลัก" class="${SCR_INP} w-20 text-center font-extrabold tracking-widest text-pink-700">
+                    <button type="button" data-f="dice" title="สุ่มรหัส" class="w-8 h-8 flex-shrink-0 rounded-lg bg-gray-50 border border-gray-200 text-gray-500"><i class="fa-solid fa-shuffle text-xs"></i></button>
+                </div>
+                <div class="flex items-center gap-1.5">
+                    <span class="text-[11px] text-gray-500 flex-shrink-0">รับ OTP ได้</span>
+                    <input data-f="limit" maxlength="4" inputmode="numeric" aria-label="จำนวนครั้ง" class="${SCR_INP} w-14 text-center font-bold">
+                    <select data-f="period" aria-label="นับแบบไหน" class="${SCR_INP} flex-1 min-w-0">
+                        <option value="total">ครั้ง · ครบแล้วล็อก</option><option value="day">ครั้ง / วัน</option><option value="month">ครั้ง / เดือน</option>
+                    </select>
+                </div>`;
+            const g = k => el.querySelector(`[data-f="${k}"]`);
+            const roll = () => {
+                const used = scrList.map(x => x.pin);
+                let p;
+                do { p = String(Math.floor(Math.random() * 10000)).padStart(4, '0'); } while (used.includes(p));
+                g('pin').value = p;
+            };
+            g('label').value = s.label || '';
+            g('label').placeholder = s.ph || 'ชื่อจอ';
+            g('pin').value = s.pin || '';
+            g('limit').value = s.limit || 0;
+            g('period').value = s.period || 'total';
+            if (!s.pin) roll();
+            ['pin', 'limit'].forEach(k => g(k).addEventListener('input', () => { g(k).value = g(k).value.replace(/\D/g, ''); }));
+            g('dice').onclick = () => { roll(); if (onChange) onChange(); };
+            if (onChange) el.addEventListener('input', onChange);
+            el.read = () => ({ label: g('label').value.trim(), pin: g('pin').value, max_count: g('limit').value || '0', period: g('period').value });
+            return el;
+        }
+        function scrCopy(s) {
+            const text = `อีเมล: ${scrEmail}\n${s.label}\nรหัส 4 หลัก: ${s.pin}`;
+            navigator.clipboard.writeText(text).then(() => showNotification('คัดลอกแล้ว'), () => prompt('คัดลอกข้อความนี้', text));
+        }
+        function scrRow(s, mainPin) {
+            const row = document.createElement('div');
+            row.className = 'screen-row rounded-2xl border p-3 space-y-2 ' + (s.active ? 'border-gray-200' : 'border-rose-200 bg-rose-50/50');
+            const full = s.limit > 0 && s.used >= s.limit;
+            const run = async (action, extra) => {
+                const d = await scrPost(action, { screen_id: s.id, ...extra });
+                if (d) renderScreens(d);
+                return d;
+            };
+            const save = scrBtn('บันทึก', 'bg-purple-600 text-white hidden', async () => {
+                if (await run('screen_save', f.read())) showNotification('บันทึกแล้ว');
+            });
+            const f = scrFields(s, () => {
+                const v = f.read();
+                save.classList.toggle('hidden', v.label === s.label && v.pin === s.pin && Number(v.max_count) === s.limit && v.period === s.period);
+            });
+            const use = document.createElement('span');
+            use.className = 'text-[11px] font-bold mr-auto ' + (!s.active || full ? 'text-rose-600' : 'text-emerald-600');
+            use.innerText = !s.active ? 'ปิดอยู่' : !s.limit ? 'ไม่จำกัด'
+                : `${full ? 'ครบแล้ว' : 'ใช้'} ${s.used}/${s.limit}` + ({ day: ' วันนี้', month: ' เดือนนี้' }[s.period] || '');
+            const bar = document.createElement('div');
+            bar.className = 'flex flex-wrap items-center gap-1.5';
+            bar.append(use, save,
+                scrBtn('<i class="fa-regular fa-copy"></i>', 'bg-gray-50 border border-gray-200 text-gray-600', () => scrCopy(s), 'คัดลอกส่งลูกค้า'),
+                scrBtn('<i class="fa-solid fa-rotate mr-1"></i>รี OTP', 'bg-emerald-500 text-white', async () => {
+                    if (!confirm(`รี OTP "${s.label}"?\nเปลี่ยนเป็นรหัส 4 หลักใหม่ (รหัสเดิมใช้ไม่ได้) และนับใหม่จาก 0`)) return;
+                    const d = await run('screen_reset');
+                    if (d) showNotification(`รี OTP แล้ว รหัสใหม่ของ ${s.label}: ${d.pin}`);
+                }, 'รหัสใหม่ + นับใหม่จาก 0'),
+                scrBtn(s.active ? 'ปิดจอ' : 'เปิดจอ', s.active ? 'bg-gray-50 border border-gray-200 text-gray-600' : 'bg-emerald-50 border border-emerald-200 text-emerald-700',
+                    () => run('screen_toggle', { active: s.active ? '0' : '1' }), s.active ? 'ปิดชั่วคราว ลูกค้าจอนี้จะขอรหัสไม่ได้' : 'เปิดให้ใช้ต่อ'),
+                scrBtn('<i class="fa-regular fa-trash-can"></i>', 'text-rose-500 hover:bg-rose-50', () => {
+                    const last = scrList.length > 1 ? '' : `\nเป็นจอสุดท้าย อีเมลนี้จะกลับไปใช้รหัสหลัก ${mainPin || '(ยังไม่ได้ตั้ง)'}`;
+                    if (confirm(`ลบ "${s.label}"?\nลูกค้าที่ใช้รหัส ${s.pin} จะขอ OTP ไม่ได้อีก${last}`)) run('screen_delete');
+                }, 'ลบจอนี้'));
+            row.append(f, bar);
+            return row;
+        }
+        function renderScreens(data) {
+            scrList = data.screens;
+            const n = scrList.length, hint = document.getElementById('screensHint'), rows = document.getElementById('screensRows');
+            hint.className = 'text-[11px] leading-relaxed rounded-xl px-3 py-2 ' + (n ? 'bg-amber-50 text-amber-800' : 'bg-purple-50 text-purple-800');
+            hint.innerText = n
+                ? 'แยกจอแล้ว ลูกค้าแต่ละคนกรอกรหัสของจอตัวเอง · รหัสหลักของอีเมลใช้ขอ OTP ไม่ได้'
+                : 'พอเพิ่มจอแรก ลูกค้าต้องใช้รหัสของจอเท่านั้น' + (data.main_pin ? ` · จอแรกใส่รหัสเดิม ${data.main_pin} ไว้ให้แล้ว ลูกค้าคนเดิมใช้ต่อได้` : '');
+            rows.replaceChildren(...scrList.map(s => scrRow(s, data.main_pin)));
+            const last = scrList[n - 1];
+            const nf = scrFields({ ph: `จอ ${n + 1}`, pin: n ? '' : data.main_pin, limit: n ? last.limit : data.main_limit, period: n ? last.period : data.main_period });
+            const add = scrBtn('<i class="fa-solid fa-plus mr-1"></i>เพิ่มจอ', 'bg-purple-600 hover:bg-purple-700 text-white w-full', async () => {
+                const d = await scrPost('screen_save', { screen_id: '', ...nf.read() });
+                if (!d) return;
+                renderScreens(d);
+                rows.scrollTop = rows.scrollHeight;
+                showNotification('เพิ่มจอแล้ว');
+            });
+            add.id = 'screenAddBtn';
+            nf.append(add);
+            document.getElementById('screenNew').replaceChildren(nf);
+        }
+        async function openScreens(id, email) {
+            scrId = id; scrEmail = email; scrChanged = false;
+            const data = await scrPost('screens_list');
+            if (!data) return;
+            document.getElementById('screensEmail').innerText = email;
+            renderScreens(data);
+            document.getElementById('screensModal').classList.remove('hidden');
+        }
+        function closeScreens() {
+            document.getElementById('screensModal').classList.add('hidden');
+            if (scrChanged) window.location.reload(); // ให้ป้ายบนการ์ดอัปเดต
         }
 
         // --- ติ๊กเลือกหลายอีเมลแล้วตั้งรหัสเดียวกัน ---

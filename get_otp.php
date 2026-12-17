@@ -598,7 +598,18 @@ if (isset($config_data['imap_emails']) && is_array($config_data['imap_emails']))
     }
 }
 
-if (!$registered_email || ($registered_email['access_pin'] ?? '') === '') {
+// แยกจอ: มีจอแล้ว ลูกค้าต้องใช้รหัสของจอตัวเอง รหัสหลักใช้ไม่ได้ (ดู otp_screens.php)
+require_once __DIR__ . '/otp_screens.php';
+$screens = [];
+if ($registered_email) {
+    try {
+        $screens = otp_screens_of($email);
+    } catch (Throwable $e) {
+        error_log('[otp_screens] ' . $e->getMessage());
+    }
+}
+
+if (!$registered_email || (!$screens && ($registered_email['access_pin'] ?? '') === '')) {
     pin_fail_response('อีเมลนี้ยังไม่ได้รับรหัสผ่านจากแอดมิน จึงยังกดขอรหัสไม่ได้ (กรุณาติดต่อแอดมินร้านค่ะ)');
 }
 
@@ -631,7 +642,11 @@ if ($attempt_row && (int)$attempt_row['locked_until'] > time()) {
     pin_fail_response("กรอกรหัสผ่านผิดหลายครั้งเกินไป กรุณารอประมาณ $wait_min นาทีแล้วลองใหม่ค่ะ", ['locked' => true]);
 }
 
-if (!hash_equals((string)$registered_email['access_pin'], $customer_pin)) {
+$screen = null;
+foreach ($screens as $s) {
+    if (hash_equals((string)$s['pin'], $customer_pin)) $screen = $s;
+}
+if (!$screen && ($screens || !hash_equals((string)$registered_email['access_pin'], $customer_pin))) {
     $fails = ($attempt_row ? (int)$attempt_row['fails'] : 0) + 1;
     $locked_until = 0;
     if ($fails >= PIN_MAX_FAILS) {
@@ -654,6 +669,13 @@ if (!hash_equals((string)$registered_email['access_pin'], $customer_pin)) {
 if ($attempt_row && $pdo_pin) {
     try { $pdo_pin->prepare("DELETE FROM pin_attempts WHERE attempt_key = ?")->execute([$attempt_key]); } catch (Throwable $e) {}
 }
+
+if ($screen && !(int)$screen['active']) {
+    echo json_encode(['success' => false, 'message' => 'รหัสนี้ถูกปิดใช้งานชั่วคราวโดยแอดมิน (กรุณาติดต่อแอดมินร้านค่ะ)']);
+    exit;
+}
+// นับจำนวนครั้งแยกตามจอ (ไม่แยกจอ = นับตามอีเมล)
+$quota_key = $screen ? otp_screen_key($screen['id']) : $email;
 
 // =========================================================================
 // 2.2 Netflix: ตั้งค่ารายอีเมลจากหน้า Admin
@@ -699,14 +721,21 @@ function apply_netflix_6digit_policy($emails) {
 // =========================================================================
 require_once __DIR__ . '/otp_quota.php';
 
+// แยกจอ → บอกหน้าเว็บด้วยว่าเป็นจำนวนของจอไหน
+function quota_with_screen($q) {
+    global $screen;
+    return $q && $screen ? $q + ['screen' => $screen['label']] : $q;
+}
+
 function quota_full_response($q) {
+    $q = quota_with_screen($q);
     echo json_encode(['success' => false, 'quota_full' => true, 'quota' => $q, 'message' => otp_quota_full_msg($q)]);
     exit;
 }
 
 // ครบจำนวนแล้ว → ไม่ต้องเปิดกล่องเมล
 try {
-    $quota_now = otp_quota_get($email);
+    $quota_now = otp_quota_get($quota_key);
 } catch (Throwable $e) {
     error_log('[otp_quota] ' . $e->getMessage());
     $quota_now = null; // ระบบนับใช้ไม่ได้ชั่วคราว → ให้ลูกค้ารับรหัสได้ตามปกติ
@@ -715,21 +744,21 @@ if ($quota_now && $quota_now['used'] >= $quota_now['limit']) quota_full_response
 
 // ส่งผลที่เจอกลับหน้าเว็บ (ทุกช่องทางใช้ตัวนี้ตัวเดียว) + นับจำนวนครั้ง
 function send_found_emails($emails) {
-    global $app_name, $email, $quota_now;
+    global $app_name, $email, $quota_now, $quota_key;
     $emails = apply_netflix_6digit_policy($emails);
     $out = ['success' => true, 'app_name' => $app_name, 'email' => $email];
     if ($quota_now) {
         $emails = array_slice(array_values($emails), 0, 1); // จำกัดจำนวน → ให้เฉพาะฉบับล่าสุด (1 ครั้ง = 1 รหัส)
-        $out['quota'] = $quota_now;
+        $out['quota'] = quota_with_screen($quota_now);
         if (empty($emails[0]['blocked'])) { // รหัสที่แอดมินปิดไว้ ลูกค้าไม่ได้เห็น → ไม่นับ
             $u = null;
             try {
-                $u = otp_quota_use($email, $app_name, $emails[0]);
+                $u = otp_quota_use($quota_key, $app_name, $emails[0]);
             } catch (Throwable $e) {
                 error_log('[otp_quota] ' . $e->getMessage());
             }
             if ($u && $u['full']) quota_full_response($u['quota']);
-            if ($u) $out['quota'] = $u['quota'];
+            if ($u) $out['quota'] = quota_with_screen($u['quota']);
         }
     }
     $out['emails'] = $emails;

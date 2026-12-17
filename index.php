@@ -754,7 +754,7 @@ $loader_txt = trim((string)($config['loader_text'] ?? '')) !== '' ? $config['loa
         function showQuota(q) {
             const el = document.getElementById('quotaInfo');
             el.classList.toggle('hidden', !q);
-            if (q) el.innerText = `รับรหัสแล้ว ${q.used}/${q.limit} ครั้ง` + ({ day: ' (วันนี้)', month: ' (เดือนนี้)' }[q.period] || '');
+            if (q) el.innerText = (q.screen ? q.screen + ' · ' : '') + `รับรหัสแล้ว ${q.used}/${q.limit} ครั้ง` + ({ day: ' (วันนี้)', month: ' (เดือนนี้)' }[q.period] || '');
         }
 
         function showError(message, title) {
