@@ -437,7 +437,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $main = otp_quota_get($item['email']);
             echo json_encode($out + [
                 'screens' => otp_screens_list($item['email']), 'main_pin' => (string)($item['access_pin'] ?? ''),
-                'main_limit' => $main['limit'] ?? 0, 'main_period' => $main['period'] ?? 'total',
+                'main_limit' => $main['limit'] ?? 0, 'main_used' => $main['used'] ?? 0, 'main_period' => $main['period'] ?? 'total',
             ]);
         } catch (Throwable $e) {
             error_log('[otp_screens] ' . $e->getMessage());
@@ -1063,22 +1063,10 @@ function render_admin_email_card($item, $app_options, $is_ms) {
                     else echo ($quota_full ? 'ครบแล้ว ' : 'OTP ') . $quota['used'] . '/' . $quota['limit'] . ($quota['period'] === 'total' ? '' : ' ' . OTP_PERIODS[$quota['period']]);
                 ?></span>
             </button>
-            <?php if ($quota): ?>
-            <button type="button" onclick="openOtpReset('<?php echo $id; ?>', '<?php echo $email; ?>', <?php echo $quota['used']; ?>, <?php echo $quota['limit']; ?>, false)" title="นับครั้งใหม่จาก 0 · ลูกค้าใช้รหัส 4 หลักเดิม"
-                    class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100">
-                <i class="fa-solid fa-rotate"></i><span>รีจำนวน</span>
-            </button>
             <?php endif; ?>
-            <?php if ($pin !== ''): ?>
-            <button type="button" onclick="openOtpReset('<?php echo $id; ?>', '<?php echo $email; ?>', <?php echo (int)($quota['used'] ?? 0); ?>, <?php echo (int)($quota['limit'] ?? 0); ?>, true)" title="สุ่มรหัส 4 หลักใหม่ + นับครั้งใหม่จาก 0"
-                    class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg border border-emerald-500 bg-emerald-500 hover:bg-emerald-600 text-white">
-                <i class="fa-solid fa-rotate"></i><span>รีรหัส + จำนวน</span>
-            </button>
-            <?php endif; ?>
-            <?php endif; ?>
-            <button type="button" onclick="openScreens('<?php echo $id; ?>', '<?php echo $email; ?>')" title="1 อีเมลขายหลายคน: แต่ละจอมีรหัส 4 หลักและจำนวนครั้งของตัวเอง"
+            <button type="button" onclick="openScreens('<?php echo $id; ?>', '<?php echo $email; ?>')" title="รีรหัส / รีจำนวนครั้ง · แยกจอ: 1 อีเมลขายหลายคน แต่ละจอมีรหัสและจำนวนครั้งของตัวเอง"
                     class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg border <?php echo $screens ? 'bg-purple-50 text-purple-700 border-purple-200' : 'bg-white text-gray-500 border-gray-200'; ?>">
-                <i class="fa-solid fa-tv"></i><span><?php echo $screens ? 'แยก ' . count($screens) . ' จอ' : 'แยกจอ'; ?></span><?php if ($screens_full): ?><span class="text-rose-600">· ครบแล้ว <?php echo $screens_full; ?></span><?php endif; ?>
+                <i class="fa-solid fa-tv"></i><span><?php echo $screens ? 'แยก ' . count($screens) . ' จอ' : 'แยกจอ / รี'; ?></span><?php if ($screens_full): ?><span class="text-rose-600">· ครบแล้ว <?php echo $screens_full; ?></span><?php endif; ?>
 
             </button>
             <select onchange="setEmailApp('<?php echo $id; ?>', this.value)" title="หมวดของอีเมลนี้ (ใช้แยกดูอีเมลตามแอป)"
@@ -2004,7 +1992,7 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
         <div class="bg-white w-full max-w-md rounded-3xl shadow-xl p-5 flex flex-col gap-3 max-h-[92vh]">
             <div class="flex items-start justify-between gap-3">
                 <div class="min-w-0">
-                    <h3 class="text-sm font-extrabold text-gray-900"><i class="fa-solid fa-tv text-purple-600 mr-1"></i>แยกจอ</h3>
+                    <h3 class="text-sm font-extrabold text-gray-900"><i class="fa-solid fa-tv text-purple-600 mr-1"></i>แยกจอ / รี</h3>
                     <p id="screensEmail" class="text-[11px] text-gray-400 break-all"></p>
                 </div>
                 <button type="button" onclick="closeScreens()" title="ปิด" class="w-8 h-8 flex-shrink-0 rounded-xl text-gray-400 hover:bg-gray-100"><i class="fa-solid fa-xmark"></i></button>
@@ -2015,7 +2003,7 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
                 <p class="text-[11px] font-bold text-purple-700">เพิ่มจอใหม่</p>
                 <div id="screenNew"></div>
             </div>
-            <p class="text-[10px] text-gray-400 leading-relaxed">จำนวนครั้ง 0 = ไม่จำกัด · "รีจำนวน" = นับใหม่ รหัสเดิม · "รีรหัส + จำนวน" = รหัสใหม่และนับใหม่ · มีผลเฉพาะจอนั้น</p>
+            <p class="text-[10px] text-gray-400 leading-relaxed">จำนวนครั้ง 0 = ไม่จำกัด · "รีจำนวน" = นับใหม่ รหัสเดิม · "รีรหัส + จำนวน" = รหัสใหม่และนับใหม่ · แยกจอแล้วมีผลเฉพาะจอนั้น</p>
         </div>
     </div>
 
@@ -2436,14 +2424,32 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
             row.append(f, bar);
             return row;
         }
+        // ยังไม่แยกจอ → แถวของรหัสหลัก มีปุ่มรีเหมือนแต่ละจอ
+        function scrMainRow(d) {
+            const row = document.createElement('div');
+            row.className = 'rounded-2xl border border-gray-200 p-3 space-y-2';
+            const full = d.main_limit > 0 && d.main_used >= d.main_limit;
+            row.innerHTML = `<div class="flex items-center justify-between gap-2 text-xs font-bold text-gray-700"><span>รหัสหลัก</span><span class="font-extrabold tracking-widest text-pink-700">${d.main_pin}</span></div>`;
+            const use = document.createElement('span');
+            use.className = 'text-[11px] font-bold mr-auto ' + (full ? 'text-rose-600' : 'text-emerald-600');
+            use.innerText = !d.main_limit ? 'ไม่จำกัด' : `${full ? 'ครบแล้ว' : 'ใช้'} ${d.main_used}/${d.main_limit}` + ({ day: ' วันนี้', month: ' เดือนนี้' }[d.main_period] || '');
+            const reset = newPin => openOtpReset(scrId, scrEmail, d.main_used, d.main_limit, newPin);
+            const bar = document.createElement('div');
+            bar.className = 'flex flex-wrap items-center gap-1.5';
+            bar.append(use,
+                ...(d.main_limit ? [scrBtn('รีจำนวน', 'bg-emerald-50 border border-emerald-300 text-emerald-700', () => reset(false), 'นับครั้งใหม่จาก 0 · รหัสเดิม')] : []),
+                scrBtn('รีรหัส + จำนวน', 'bg-emerald-500 border border-emerald-500 text-white', () => reset(true), 'รหัสใหม่ + นับครั้งใหม่จาก 0'));
+            row.append(bar);
+            return row;
+        }
         function renderScreens(data) {
             scrList = data.screens;
             const n = scrList.length, hint = document.getElementById('screensHint'), rows = document.getElementById('screensRows');
             hint.className = 'text-[11px] leading-relaxed rounded-xl px-3 py-2 ' + (n ? 'bg-amber-50 text-amber-800' : 'bg-purple-50 text-purple-800');
             hint.innerText = n
                 ? 'แยกจอแล้ว ลูกค้าแต่ละคนกรอกรหัสของจอตัวเอง · รหัสหลักของอีเมลใช้ขอ OTP ไม่ได้'
-                : 'พอเพิ่มจอแรก ลูกค้าต้องใช้รหัสของจอเท่านั้น' + (data.main_pin ? ` · จอแรกใส่รหัสเดิม ${data.main_pin} ไว้ให้แล้ว ลูกค้าคนเดิมใช้ต่อได้` : '');
-            rows.replaceChildren(...scrList.map(s => scrRow(s, data.main_pin)));
+                : 'ถ้าขายหลายคน ให้เพิ่มจอด้านล่าง · พอเพิ่มจอแรก ลูกค้าต้องใช้รหัสของจอเท่านั้น' + (data.main_pin ? ` · จอแรกใส่รหัสเดิม ${data.main_pin} ไว้ให้แล้ว ลูกค้าคนเดิมใช้ต่อได้` : '');
+            rows.replaceChildren(...(n ? scrList.map(s => scrRow(s, data.main_pin)) : data.main_pin ? [scrMainRow(data)] : []));
             const last = scrList[n - 1];
             const nf = scrFields({ ph: `จอ ${n + 1}`, pin: n ? '' : data.main_pin, limit: n ? last.limit : data.main_limit, period: n ? last.period : data.main_period });
             const add = scrBtn('<i class="fa-solid fa-plus mr-1"></i>เพิ่มจอ', 'bg-purple-600 hover:bg-purple-700 text-white w-full', async () => {
