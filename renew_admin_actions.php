@@ -44,10 +44,15 @@ try {
         foreach ($db->query("SELECT email FROM renew_fams")->fetchAll(PDO::FETCH_COLUMN) as $fe) {
             $fams[strtolower($fe)] = ['email' => $fe, 'members' => [], 'saved' => true];
         }
+        renew_fix_old_marks(); // ไม่ต้องรอ cron: ปลดรายการที่ระบบเดิมติ๊กผิดให้เห็นทันที
+        $rows = $db->query("SELECT * FROM renewals ORDER BY status = 'active' DESC, expires_on ASC")->fetchAll();
         $now_th = new DateTime('now', new DateTimeZone('Asia/Bangkok'));
+        $sent_logs = $db->query("SELECT created_at, body FROM renew_log WHERE title LIKE '📨%' ORDER BY created_at DESC LIMIT 400")->fetchAll();
         foreach ($rows as $r) {
             $fee = renew_fee($r);
+            [$rstate, $rwhy] = renew_remind_state($r, $now_th, $sent_logs);
             $list[] = [
+                'remind_state' => $rstate, 'remind_why' => $rwhy,
                 'id' => $r['id'], 'customer_email' => $r['customer_email'], 'shop_email' => $r['shop_email'],
                 'package_id' => $r['package_id'], 'package' => $pk[$r['package_id']]['name'] ?? '-',
                 'line_linked' => (bool)$r['line_user_id'], 'line_user_id' => (string)($r['line_user_id'] ?? ''), 'line_name' => $r['line_name'], 'link_code' => $r['link_code'],
@@ -57,7 +62,7 @@ try {
                 'reminded' => $r['reminded_for'] === $r['expires_on'], 'remind_at' => (string)($r['remind_at'] ?? ''),
                 'next_remind_th' => renew_next_remind_th($r),
                 // ถึงรอบเตือนแล้วแต่ลูกค้ายังไม่ได้รับ + เหตุผล (แสดงในรายการ / ตัวกรอง "เตือนไม่ได้")
-                'remind_reached' => renew_remind_reached($r, $now_th), 'remind_fails' => (int)$r['remind_fails'], 'remind_err' => (string)$r['remind_err'],
+                'remind_fails' => (int)$r['remind_fails'], 'remind_err' => (string)$r['remind_err'],
                 'remind_at_th' => !empty($r['remind_at']) ? renew_date_th(substr($r['remind_at'], 0, 10)) . ' ' . substr($r['remind_at'], 11, 5) . ' น.' : '', 'renewed' => (int)$r['renewed_count'],
                 'pending' => isset($pending[$r['id']]) ? (float)$pending[$r['id']]['amount'] : null,
                 'pay_id' => $pending[$r['id']]['id'] ?? null,
@@ -112,6 +117,31 @@ try {
                 return ['key' => $k, 'label' => $d['label'], 'when' => $d['when'], 'vars' => $d['vars'], 'default' => $d['default'], 'value' => renew_msg_custom()[$k] ?? ''];
             }, array_keys(renew_msg_defs()), renew_msg_defs()),
         ]);
+    }
+
+    // ---------- ส่งเตือนให้คนที่ตกหล่นตอนนี้เลย (แอดมินติ๊กเลือก) ----------
+    if ($action === 'renew_remind_many') {
+        @set_time_limit(120);
+        $ids = array_slice(array_filter(array_map('trim', explode(',', renew_post('ids')))), 0, 200);
+        if (!$ids) renew_fail('กรุณาติ๊กเลือกลูกค้าที่จะส่ง');
+        if (renew_settings()['line_token'] === '') renew_fail('ยังไม่ได้ใส่ Channel access token ของ LINE');
+        $t0 = microtime(true);
+        $sent = 0; $bad = []; $left = 0;
+        foreach ($ids as $i => $one) {
+            if (microtime(true) - $t0 > 25) { $left = count($ids) - $i; break; }
+            $r = renew_get($one);
+            if (!$r || !$r['line_user_id'] || $r['status'] !== 'active') { $bad[] = ($r['customer_email'] ?? $one) . ': ยังไม่ผูก LINE หรือหยุดแล้ว'; continue; }
+            if (time() - (int)$r['remind_try_at'] < 20) { $bad[] = $r['customer_email'] . ': เพิ่งส่งไปเมื่อครู่'; continue; } // กดซ้ำ / cron กำลังส่งอยู่
+            $claim = $db->prepare("UPDATE renewals SET remind_try_at = ? WHERE id = ? AND remind_try_at = ?");
+            $claim->execute([time(), $r['id'], (int)$r['remind_try_at']]);
+            if ($claim->rowCount() !== 1) continue;
+            try { [$ok, $why, $stop] = renew_send_reminder($r); }
+            catch (Throwable $e) { error_log('[renew] ' . $e->getMessage()); [$ok, $why, $stop] = [false, 'ระบบขัดข้อง', false]; }
+            if ($ok) $sent++; else $bad[] = $r['customer_email'] . ': ' . $why;
+            if ($stop) { $left = count($ids) - $i - 1; break; }
+        }
+        renew_out(['success' => true, 'sent' => $sent, 'failed' => $bad, 'left' => $left,
+            'message' => "ส่งแล้ว $sent คน" . ($bad ? ' · ไม่สำเร็จ ' . count($bad) . ' คน' : '') . ($left ? " · ยังไม่ได้ส่ง $left คน" : '')]);
     }
 
     // ---------- โควตาข้อความ LINE ของเดือนนี้ (ถาม LINE ตรง ๆ) ----------
@@ -221,6 +251,7 @@ try {
         if ($action === 'renew_remind') {
             if (!$r['line_user_id']) renew_fail('ลูกค้ายังไม่ได้ผูกแชท LINE — ส่งรหัส ' . $r['link_code'] . ' ให้ลูกค้าก่อน');
             if (renew_settings()['line_token'] === '') renew_fail('ยังไม่ได้ใส่ Channel access token ของ LINE');
+            $db->prepare("UPDATE renewals SET remind_try_at = ? WHERE id = ?")->execute([time(), $r['id']]); // cron ที่วิ่งพร้อมกันจะไม่ส่งซ้อน
             $r['remind_key'] = ''; // กดส่งเอง = ตั้งใจส่งอีกครั้ง
             [$ok, $note] = renew_send_reminder($r);
             if (!$ok) renew_fail('ส่งไม่สำเร็จ — ' . $note);
