@@ -431,7 +431,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } elseif ($action !== 'screens_list') {
                 if (!otp_screen_get($item['email'], $sid)) $fail('ไม่พบจอนี้ (อาจถูกลบไปแล้ว)', 404);
                 if ($action === 'screen_toggle') otp_screen_active($sid, ($_POST['active'] ?? '') === '1');
-                if ($action === 'screen_reset') $out['pin'] = otp_screen_reset($item['email'], $sid);
+                if ($action === 'screen_reset') $out['pin'] = otp_screen_reset($item['email'], $sid, ($_POST['new_pin'] ?? '1') === '1');
                 if ($action === 'screen_delete') otp_screen_delete($sid);
             }
             $main = otp_quota_get($item['email']);
@@ -1064,9 +1064,15 @@ function render_admin_email_card($item, $app_options, $is_ms) {
                 ?></span>
             </button>
             <?php if ($quota): ?>
-            <button type="button" onclick="openOtpReset('<?php echo $id; ?>', '<?php echo $email; ?>', <?php echo $quota['used']; ?>, <?php echo $quota['limit']; ?>)" title="นับครั้งใหม่จาก 0 ให้ลูกค้ารับรหัสได้อีก"
-                    class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white">
-                <i class="fa-solid fa-rotate"></i><span>รี OTP</span>
+            <button type="button" onclick="openOtpReset('<?php echo $id; ?>', '<?php echo $email; ?>', <?php echo $quota['used']; ?>, <?php echo $quota['limit']; ?>, false)" title="นับครั้งใหม่จาก 0 · ลูกค้าใช้รหัส 4 หลักเดิม"
+                    class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100">
+                <i class="fa-solid fa-rotate"></i><span>รีจำนวน</span>
+            </button>
+            <?php endif; ?>
+            <?php if ($pin !== ''): ?>
+            <button type="button" onclick="openOtpReset('<?php echo $id; ?>', '<?php echo $email; ?>', <?php echo (int)($quota['used'] ?? 0); ?>, <?php echo (int)($quota['limit'] ?? 0); ?>, true)" title="สุ่มรหัส 4 หลักใหม่ + นับครั้งใหม่จาก 0"
+                    class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg border border-emerald-500 bg-emerald-500 hover:bg-emerald-600 text-white">
+                <i class="fa-solid fa-rotate"></i><span>รีรหัส + จำนวน</span>
             </button>
             <?php endif; ?>
             <?php endif; ?>
@@ -1981,7 +1987,7 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
                 <input type="number" id="otpLimitCount" min="0" max="9999" onkeydown="if(event.key==='Enter') saveOtpLimit()" class="w-full px-4 py-3 rounded-2xl border border-amber-200 bg-amber-50/50 text-2xl font-extrabold text-center text-amber-700 outline-none focus:ring-2 focus:ring-amber-400"></label>
             <label class="block space-y-1"><span class="text-[11px] font-bold text-gray-600">นับแบบไหน</span>
                 <select id="otpLimitPeriod" class="w-full px-3 py-2.5 rounded-xl border border-gray-200 text-xs font-bold text-gray-700 outline-none">
-                    <option value="total">ครบแล้วล็อก จนกว่าแอดมินกดรี OTP</option>
+                    <option value="total">ครบแล้วล็อก จนกว่าแอดมินกดรี</option>
                     <option value="day">ต่อวัน (เริ่มใหม่เที่ยงคืน)</option>
                     <option value="month">ต่อเดือน (เริ่มใหม่วันที่ 1)</option>
                 </select></label>
@@ -2009,7 +2015,7 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
                 <p class="text-[11px] font-bold text-purple-700">เพิ่มจอใหม่</p>
                 <div id="screenNew"></div>
             </div>
-            <p class="text-[10px] text-gray-400 leading-relaxed">จำนวนครั้ง 0 = ไม่จำกัด · "รี OTP" = เปลี่ยนรหัสใหม่ + นับใหม่จาก 0 เฉพาะจอนั้น จออื่นไม่กระทบ</p>
+            <p class="text-[10px] text-gray-400 leading-relaxed">จำนวนครั้ง 0 = ไม่จำกัด · "รีจำนวน" = นับใหม่ รหัสเดิม · "รีรหัส + จำนวน" = รหัสใหม่และนับใหม่ · มีผลเฉพาะจอนั้น</p>
         </div>
     </div>
 
@@ -2017,21 +2023,19 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
     <div id="otpResetModal" class="hidden fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
         <div class="bg-white w-full max-w-xs rounded-3xl shadow-xl p-6 space-y-4 text-center">
             <div>
-                <h3 class="text-sm font-extrabold text-gray-900">รี OTP</h3>
+                <h3 id="otpResetTitle" class="text-sm font-extrabold text-gray-900"></h3>
                 <p id="otpResetEmail" class="text-[11px] text-gray-400 break-all"></p>
             </div>
             <div id="otpResetAsk" class="space-y-4">
-                <p class="text-xs text-gray-600">นับครั้งใหม่ <b id="otpResetFrom"></b> → <b id="otpResetTo" class="text-emerald-600"></b></p>
-                <label class="flex items-start gap-2 text-left text-[11px] text-gray-600 bg-gray-50 rounded-xl p-3 cursor-pointer">
-                    <input type="checkbox" id="otpResetPin" checked class="mt-0.5 accent-purple-600">
-                    <span><b>เปลี่ยนรหัส 4 หลักใหม่ด้วย</b><br>รหัสเดิมจะใช้ไม่ได้ ต้องส่งรหัสใหม่ให้ลูกค้า</span></label>
+                <p id="otpResetCount" class="text-xs text-gray-600">นับครั้งใหม่ <b id="otpResetFrom"></b> → <b id="otpResetTo" class="text-emerald-600"></b></p>
+                <p id="otpResetNote" class="text-[11px] text-gray-600 bg-gray-50 rounded-xl p-3"></p>
                 <div class="flex gap-2">
                     <button type="button" onclick="document.getElementById('otpResetModal').classList.add('hidden')" class="flex-1 py-2.5 text-xs font-semibold text-gray-600 hover:bg-gray-100 rounded-xl">ยกเลิก</button>
-                    <button type="button" id="otpResetGo" onclick="doOtpReset()" class="flex-1 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-white font-bold text-xs rounded-xl"><i class="fa-solid fa-rotate mr-1"></i>รี OTP</button>
+                    <button type="button" id="otpResetGo" onclick="doOtpReset()" class="flex-1 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-white font-bold text-xs rounded-xl"><i class="fa-solid fa-rotate mr-1"></i>ยืนยัน</button>
                 </div>
             </div>
             <div id="otpResetDone" class="hidden space-y-4">
-                <p class="text-xs font-bold text-emerald-600">รี OTP แล้ว ลูกค้ารับรหัสได้อีกครั้ง</p>
+                <p class="text-xs font-bold text-emerald-600">รีเรียบร้อยแล้ว</p>
                 <div><p id="otpResetPinLabel" class="text-[11px] text-gray-500"></p><p id="otpResetNewPin" class="text-3xl font-extrabold tracking-[0.3em] text-pink-700"></p></div>
                 <div class="flex gap-2">
                     <button type="button" onclick="copyOtpReset()" class="flex-1 py-2.5 border border-purple-200 bg-purple-50 text-purple-700 font-bold text-xs rounded-xl"><i class="fa-regular fa-copy mr-1"></i>คัดลอกส่งลูกค้า</button>
@@ -2261,7 +2265,7 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
 
         // --- จำกัดจำนวนครั้งที่รับ OTP / รี OTP ---
         let otpLimitIds = [];
-        let otpResetId = '';
+        let otpResetId = '', otpResetNewPin = true;
         async function postOtpAction(action, formData) {
             try {
                 const res = await fetch('admin.php?action=' + action, { method: 'POST', body: formData });
@@ -2295,19 +2299,24 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
             showNotification(data.message);
             setTimeout(() => window.location.reload(), 600);
         }
-        function openOtpReset(id, email, used, limit) {
+        function openOtpReset(id, email, used, limit, newPin) {
             otpResetId = id;
+            otpResetNewPin = newPin;
+            document.getElementById('otpResetTitle').innerText = newPin ? 'รีรหัส + จำนวนครั้ง' : 'รีจำนวนครั้ง';
+            document.getElementById('otpResetCount').classList.toggle('hidden', !limit); // ไม่จำกัดจำนวน = ไม่มีอะไรให้นับใหม่
+            document.getElementById('otpResetNote').innerText = newPin
+                ? 'ระบบสุ่มรหัส 4 หลักใหม่ให้ รหัสเดิมจะใช้ไม่ได้ ต้องส่งรหัสใหม่ให้ลูกค้า'
+                : 'รหัส 4 หลักไม่เปลี่ยน ลูกค้าใช้รหัสเดิมขอ OTP ต่อได้เลย';
             document.getElementById('otpResetEmail').innerText = email;
             document.getElementById('otpResetFrom').innerText = `${used}/${limit}`;
             document.getElementById('otpResetTo').innerText = `0/${limit}`;
-            document.getElementById('otpResetPin').checked = true;
             document.getElementById('otpResetAsk').classList.remove('hidden');
             document.getElementById('otpResetDone').classList.add('hidden');
             document.getElementById('otpResetModal').classList.remove('hidden');
         }
         async function doOtpReset() {
             const btn = document.getElementById('otpResetGo');
-            const newPin = document.getElementById('otpResetPin').checked;
+            const newPin = otpResetNewPin;
             const formData = new FormData();
             formData.append('id', otpResetId);
             formData.append('new_pin', newPin ? '1' : '0');
@@ -2409,11 +2418,15 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
             bar.className = 'flex flex-wrap items-center gap-1.5';
             bar.append(use, save,
                 scrBtn('<i class="fa-regular fa-copy"></i>', 'bg-gray-50 border border-gray-200 text-gray-600', () => scrCopy(s), 'คัดลอกส่งลูกค้า'),
-                scrBtn('<i class="fa-solid fa-rotate mr-1"></i>รี OTP', 'bg-emerald-500 text-white', async () => {
-                    if (!confirm(`รี OTP "${s.label}"?\nเปลี่ยนเป็นรหัส 4 หลักใหม่ (รหัสเดิมใช้ไม่ได้) และนับใหม่จาก 0`)) return;
-                    const d = await run('screen_reset');
-                    if (d) showNotification(`รี OTP แล้ว รหัสใหม่ของ ${s.label}: ${d.pin}`);
-                }, 'รหัสใหม่ + นับใหม่จาก 0'),
+                ...(s.limit ? [scrBtn('รีจำนวน', 'bg-emerald-50 border border-emerald-300 text-emerald-700', async () => {
+                    if (!confirm(`รีจำนวนครั้งของ "${s.label}"?\nนับใหม่ ${s.used}/${s.limit} → 0/${s.limit} · รหัส ${s.pin} ใช้ต่อได้เหมือนเดิม`)) return;
+                    if (await run('screen_reset', { new_pin: '0' })) showNotification(`รีจำนวนครั้งของ ${s.label} แล้ว`);
+                }, 'นับครั้งใหม่จาก 0 · รหัสเดิม')] : []),
+                scrBtn('รีรหัส + จำนวน', 'bg-emerald-500 border border-emerald-500 text-white', async () => {
+                    if (!confirm(`รีรหัสและจำนวนครั้งของ "${s.label}"?\nสุ่มรหัส 4 หลักใหม่ (รหัส ${s.pin} จะใช้ไม่ได้) และนับใหม่จาก 0`)) return;
+                    const d = await run('screen_reset', { new_pin: '1' });
+                    if (d) showNotification(`รีแล้ว รหัสใหม่ของ ${s.label}: ${d.pin}`);
+                }, 'รหัสใหม่ + นับครั้งใหม่จาก 0'),
                 scrBtn(s.active ? 'ปิดจอ' : 'เปิดจอ', s.active ? 'bg-gray-50 border border-gray-200 text-gray-600' : 'bg-emerald-50 border border-emerald-200 text-emerald-700',
                     () => run('screen_toggle', { active: s.active ? '0' : '1' }), s.active ? 'ปิดชั่วคราว ลูกค้าจอนี้จะขอรหัสไม่ได้' : 'เปิดให้ใช้ต่อ'),
                 scrBtn('<i class="fa-regular fa-trash-can"></i>', 'text-rose-500 hover:bg-rose-50', () => {

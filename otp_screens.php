@@ -104,11 +104,14 @@ function otp_screen_active($id, $active) {
     otp_screens_db()->prepare("UPDATE otp_screens SET active = ? WHERE id = ?")->execute([$active ? 1 : 0, $id]);
 }
 
-// รี OTP ของจอ: รหัสใหม่ที่ไม่ซ้ำจออื่น + นับใหม่จาก 0 · คืนรหัสใหม่
-function otp_screen_reset($email, $id) {
-    $used = array_column(otp_screens_of($email), 'pin');
-    do { $pin = str_pad((string)random_int(0, 9999), 4, '0', STR_PAD_LEFT); } while (in_array($pin, $used, true));
-    otp_screens_db()->prepare("UPDATE otp_screens SET pin = ? WHERE id = ?")->execute([$pin, $id]);
+// รีของจอ: นับใหม่จาก 0 · $new_pin = สุ่มรหัสใหม่ที่ไม่ซ้ำจออื่นด้วย · คืนรหัสที่ใช้ได้ตอนนี้
+function otp_screen_reset($email, $id, $new_pin) {
+    $pins = array_column(otp_screens_of($email), 'pin', 'id');
+    $pin = $pins[$id];
+    if ($new_pin) {
+        do { $pin = str_pad((string)random_int(0, 9999), 4, '0', STR_PAD_LEFT); } while (in_array($pin, $pins, true));
+        otp_screens_db()->prepare("UPDATE otp_screens SET pin = ? WHERE id = ?")->execute([$pin, $id]);
+    }
     otp_quota_reset(otp_screen_key($id));
     return $pin;
 }
