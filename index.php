@@ -297,6 +297,8 @@ $loader_txt = trim((string)($config['loader_text'] ?? '')) !== '' ? $config['loa
                 <span class="text-[11px] text-candy-400">Monali OTP</span>
             </div>
 
+            <div id="quotaInfo" class="hidden text-center text-[11px] font-semibold text-candy-600 bg-white/70 px-4 py-2 border-b border-candy-100"></div>
+
             <!-- 1. Inbox List View -->
             <div id="inboxListView" class="p-4 md:p-6 space-y-4">
                 <div class="flex items-center justify-between text-xs font-semibold text-candy-700 border-b border-candy-100 pb-2">
@@ -635,6 +637,7 @@ $loader_txt = trim((string)($config['loader_text'] ?? '')) !== '' ? $config['loa
                         const data = await response.json();
                         if (data.success && data.emails && data.emails.length > 0) {
                             currentEmails = data.emails;
+                            showQuota(data.quota);
                             renderEmails(data.emails, selectedApp);
                             document.getElementById('errorBox').classList.add('hidden');
                             openEmailDetail(0);
@@ -642,6 +645,10 @@ $loader_txt = trim((string)($config['loader_text'] ?? '')) !== '' ? $config['loa
                             stopOTPPolling();
                         } else if (data.success === false && data.pin_error) {
                             handlePinError(data);
+                            stopOTPPolling();
+                        } else if (data.success === false && data.quota_full) {
+                            resultBox.classList.add('hidden');
+                            showError(data.message, 'รับรหัสครบจำนวนแล้ว');
                             stopOTPPolling();
                         } else if (data.success === false && data.ms_broken) {
                             showError(data.message);
@@ -698,6 +705,11 @@ $loader_txt = trim((string)($config['loader_text'] ?? '')) !== '' ? $config['loa
                     handlePinError(data);
                     return;
                 }
+                if (data.success === false && data.quota_full) {
+                    statusBox.classList.add('hidden');
+                    showError(data.message, 'รับรหัสครบจำนวนแล้ว');
+                    return;
+                }
                 if (data.success === false && data.message && (data.ms_broken || /ล็อก/.test(data.message))) {
                     statusBox.classList.add('hidden');
                     showError(data.message);
@@ -705,6 +717,7 @@ $loader_txt = trim((string)($config['loader_text'] ?? '')) !== '' ? $config['loa
                 }
 
                 document.getElementById('recipientEmailList').innerText = emailInput;
+                showQuota(data.success ? data.quota : null);
                 document.getElementById('inboxListView').classList.remove('hidden');
                 document.getElementById('emailDetailView').classList.add('hidden');
 
@@ -737,7 +750,15 @@ $loader_txt = trim((string)($config['loader_text'] ?? '')) !== '' ? $config['loa
             }
         }
 
-        function showError(message) {
+        // รับรหัสไปแล้วกี่ครั้ง (เฉพาะอีเมลที่ร้านจำกัดจำนวนไว้)
+        function showQuota(q) {
+            const el = document.getElementById('quotaInfo');
+            el.classList.toggle('hidden', !q);
+            if (q) el.innerText = `รับรหัสแล้ว ${q.used}/${q.limit} ครั้ง` + ({ day: ' (วันนี้)', month: ' (เดือนนี้)' }[q.period] || '');
+        }
+
+        function showError(message, title) {
+            document.getElementById('errorTitle').innerText = title || 'อุ๊ย! มีบางอย่างผิดพลาด';
             document.getElementById('errorMessage').innerText = message;
             document.getElementById('errorBox').classList.remove('hidden');
         }

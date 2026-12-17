@@ -17,6 +17,7 @@ require_once __DIR__ . '/config_store.php';
 const RENEW_SLIP_WINDOW = 2 * 3600;  // รูปที่ส่งหลังกด "กดต่ออายุ" ไม่เกิน 2 ชม. (รูปแรก) = สลิปค่าต่อเมล · เกินนี้ถือเป็นสลิปทั่วไป
 const RENEW_QR_TTL      = 15 * 60;   // QR ใช้ได้ 15 นาที
 const RENEW_SLIP_GRACE  = 15 * 60;   // ส่งสลิปได้ถึง 15 นาทีหลัง QR หมดอายุ (โอนทันแต่ส่งช้า)
+const RENEW_REMIND_RESET = "remind_try_at = 0, remind_fails = 0, remind_err = '', remind_key = '', remind_note_for = ''"; // เริ่มรอบเตือนใหม่
 const RENEW_MAX_ATTEMPT = 5;         // ส่งสลิปผิดได้กี่ครั้งต่อ 1 QR
 
 // ---------------------------------------------------------------- ฐานข้อมูล
@@ -125,6 +126,11 @@ function renew_schema($pdo) {
     if (!in_array('remind_at', $cols, true)) {
         $pdo->exec("ALTER TABLE renewals ADD COLUMN remind_at VARCHAR(16) NULL"); // วัน-เวลาแจ้งเตือนที่แอดมินกำหนดเอง 'YYYY-MM-DD HH:MM' (เวลาไทย)
     }
+    // สถานะการส่งเตือนของรอบนี้: ลองล่าสุดเมื่อไหร่ / ไม่ผ่านกี่ครั้ง / เพราะอะไร / เลขกำกับกันส่งซ้ำ / แจ้งแอดมินว่ายังไม่ผูกแล้ว
+    foreach (['remind_try_at' => 'INT NOT NULL DEFAULT 0', 'remind_fails' => 'INT NOT NULL DEFAULT 0', 'remind_err' => "VARCHAR(255) NOT NULL DEFAULT ''",
+              'remind_key' => "VARCHAR(40) NOT NULL DEFAULT ''", 'remind_note_for' => "VARCHAR(10) NOT NULL DEFAULT ''"] as $c => $def) {
+        if (!in_array($c, $cols, true)) $pdo->exec("ALTER TABLE renewals ADD COLUMN $c $def");
+    }
 }
 
 function renew_id($prefix = '') {
@@ -151,6 +157,7 @@ function renew_setting_defaults() {
         'pay_text'         => '1',     // 1 = ส่งข้อความบอกยอดตามหลังรูปวิธีชำระเงิน · 0 = ส่งแค่รูป
         'pay_style'        => 'static', // static = ส่งรูปวิธีชำระเงินของร้านตามเดิม (QR/บัญชีในรูป) · image = รูปของร้าน + QR ยอดพอดีวางทับ · qr = รูป QR ยอดพอดีอย่างเดียว
         'remind_days'      => '3',
+        'remind_cfg_at'    => '0',     // แก้เวลา/จำนวนวันเตือนล่าสุดเมื่อไหร่
         'remind_time'      => '09:00', // เวลาที่ส่งการ์ดเตือนอัตโนมัติ (เวลาไทย) — ส่งรอบแรกที่ cron ทำงานตั้งแต่เวลานี้ของวันนั้น
         'grace_days'       => '3',
         'late_fee'         => '10',
@@ -357,7 +364,7 @@ function renew_extend($renewal_id, $package_id, $days) {
     $base = max($r['expires_on'], renew_today());
     $new_exp = renew_add_days($base, (int)$days);
     $db->prepare("UPDATE renewals SET expires_on = ?, package_id = ?, renewed_count = renewed_count + 1,
-                  reminded_for = NULL, lapsed_for = NULL, removed_at = NULL, remind_at = NULL, status = 'active', updated_at = ? WHERE id = ?")
+                  reminded_for = NULL, lapsed_for = NULL, removed_at = NULL, remind_at = NULL, status = 'active', " . RENEW_REMIND_RESET . ", updated_at = ? WHERE id = ?")
        ->execute([$new_exp, $package_id ?: $r['package_id'], time(), $renewal_id]);
     return $new_exp;
 }
@@ -387,11 +394,12 @@ function renew_notify_admin($title, $lines = []) {
 }
 
 // ---------------------------------------------------------------- LINE Messaging API
-function line_api($method, $path, $body = null, $host = 'api.line.me') {
+function line_api($method, $path, $body = null, $host = 'api.line.me', $extra_headers = []) {
     $token = renew_settings()['line_token'];
     if ($token === '') return [0, null];
-    $ch = curl_init("https://$host/v2/bot/$path");
-    $headers = ['Authorization: Bearer ' . $token];
+    $base = OTP_LOCAL_MODE && getenv('LINE_API_BASE') ? getenv('LINE_API_BASE') : "https://$host"; // เครื่องทดลองใช้ LINE จำลองได้
+    $ch = curl_init("$base/v2/bot/$path");
+    $headers = array_merge(['Authorization: Bearer ' . $token], $extra_headers);
     if ($body !== null) {
         $headers[] = 'Content-Type: application/json';
         curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_UNESCAPED_UNICODE));
@@ -415,11 +423,25 @@ function line_reply($reply_token, $messages) {
     return $http === 200;
 }
 
-function line_push($to, $messages) {
+// $retry_key (UUID) = กันส่งซ้ำ: LINE เคยรับเลขนี้ไปแล้วจะตอบ 409 = ถือว่าส่งสำเร็จ
+function line_push($to, $messages, $retry_key = '') {
+    $GLOBALS['line_last_http'] = 0;
+    $GLOBALS['line_last_error'] = '';
     if (!$to || !$messages) return false;
-    [$http, $res] = line_api('POST', 'message/push', ['to' => $to, 'messages' => array_slice($messages, 0, 5)]);
+    [$http, $res] = line_api('POST', 'message/push', ['to' => $to, 'messages' => array_slice($messages, 0, 5)], 'api.line.me', $retry_key !== '' ? ['X-Line-Retry-Key: ' . $retry_key] : []);
+    $GLOBALS['line_last_http'] = $http;
+    if ($retry_key !== '' && $http === 409) return true;
     if ($http !== 200) $GLOBALS['line_last_error'] = 'HTTP ' . $http . ' ' . mb_substr((string)(json_decode((string)$res, true)['message'] ?? ''), 0, 150);
     return $http === 200;
+}
+
+// โควตาข้อความของ LINE OA เดือนนี้ → ['limit' => int|null (null = ไม่จำกัด), 'used' => int] · อ่านไม่ได้ = null
+function line_quota() {
+    [$h1, $r1] = line_api('GET', 'message/quota');
+    [$h2, $r2] = line_api('GET', 'message/quota/consumption');
+    if ($h1 !== 200 || $h2 !== 200) return null;
+    $q = json_decode((string)$r1, true);
+    return ['limit' => ($q['type'] ?? '') === 'limited' ? (int)($q['value'] ?? 0) : null, 'used' => (int)(json_decode((string)$r2, true)['totalUsage'] ?? 0)];
 }
 
 function line_profile_name($uid) {
@@ -795,9 +817,10 @@ function renew_next_remind_th($r) {
     if ($r['status'] !== 'active' || !empty($r['removed_at']) || $r['reminded_for'] === $r['expires_on']) return '';
     $tz = new DateTimeZone('Asia/Bangkok');
     $now = new DateTime('now', $tz);
-    if (!empty($r['remind_at'])) {
+    if (renew_remind_due($r, $now)) return 'รอบ cron ถัดไป';
+    if (!empty($r['remind_at']) && $r['remind_at'] > $now->format('Y-m-d H:i')) {
         $at = $r['remind_at'];
-        return $at <= $now->format('Y-m-d H:i') ? 'รอบ cron ถัดไป (เลยเวลาที่ตั้งแล้ว)' : renew_date_th(substr($at, 0, 10)) . ' ' . substr($at, 11, 5) . ' น.';
+        return renew_date_th(substr($at, 0, 10)) . ' ' . substr($at, 11, 5) . ' น.';
     }
     if ($r['expires_on'] < renew_today(-1)) return '';
     $t = renew_settings()['remind_time'];
@@ -812,61 +835,176 @@ function renew_next_remind_th($r) {
     return renew_date_th($day) . ' ' . $t . ' น.' . ($day === $today && renew_in_remind_window($now) ? ' (รอบ cron ถัดไป)' : '');
 }
 
-function renew_sweep() {
-    $db = renew_db();
-    $out = ['reminded' => 0, 'unlinked' => 0, 'lapsed' => 0, 'expired_qr' => 0];
-    $remind_days = (int)renew_num('remind_days');
-    $in_window = renew_in_remind_window();
+// ช่วงเวลาอัตโนมัติยังเปิดอยู่ไหมสำหรับรายการนี้
+//   ปกติ = [เวลาที่ตั้ง, +30 นาที) · รายการที่พร้อมส่งตั้งแต่ก่อนถึงเวลา แต่ยังส่งไม่ครบ/ส่งไม่ผ่าน/cron มาช้า → ตามส่งได้ถึง 2 ชม.
+//   (เพิ่งเพิ่ม/เพิ่งแก้หลังเวลาที่ตั้ง → ไม่ส่งนอกเวลา รอเวลาเดิมของวันถัดไป)
+function renew_window_open($r, $now) {
+    if (renew_in_remind_window($now)) return true;
+    $t = renew_settings()['remind_time'];
+    if (!preg_match('/^([01]\d|2[0-3]):([0-5]\d)$/', $t, $m)) $m = [0, 9, 0];
+    $since = ((int)$now->format('G') * 60 + (int)$now->format('i') - (int)$m[1] * 60 - (int)$m[2] + 1440) % 1440;
+    if ($since >= 120) return false;
+    $start = $now->getTimestamp() - $since * 60 - (int)$now->format('s');
+    return (int)$r['updated_at'] < $start && (int)(renew_settings()['remind_cfg_at'] ?? 0) < $start;
+}
 
-    // 1) ใกล้หมด → เตือนครั้งเดียวต่อรอบ · ส่งเฉพาะช่วงเวลาที่แอดมินตั้ง (เช่น 09:00–09:29)
-    //    เลยช่วงไปแล้ว (เช่น เพิ่มลูกค้าตอนบ่าย / แก้วันหมดอายุ) → รอเวลาเดียวกันของวันถัดไป
-    $due = [];
-    if ($in_window) {
-        $st = $db->prepare("SELECT * FROM renewals WHERE status = 'active' AND removed_at IS NULL AND (reminded_for IS NULL OR reminded_for <> expires_on) AND (remind_at IS NULL OR remind_at = '') AND expires_on <= ? AND expires_on >= ? LIMIT 40");
-        $st->execute([renew_today($remind_days), renew_today(-1)]);
-        $due = $st->fetchAll();
+// ถึงรอบเตือนของรายการนี้หรือยัง (ไม่สนว่าตอนนี้อยู่ในช่วงเวลาส่งไหม) — ใช้บอกแอดมินว่ารายการไหนควรได้รับเตือนแล้ว
+function renew_remind_reached($r, $now) {
+    if ($r['status'] !== 'active' || !empty($r['removed_at'])) return false;
+    $recent = $r['expires_on'] >= renew_today(-1);
+    if (!empty($r['remind_at'])) {
+        return $r['remind_at'] <= $now->format('Y-m-d H:i')
+            && ($recent || $r['remind_at'] >= (clone $now)->modify('-2 day')->format('Y-m-d H:i'));
     }
-    // วัน-เวลาที่แอดมินกำหนดเองรายคน (ข้ามวัน/ข้ามเดือนได้) → ส่งเมื่อถึงเวลานั้น ไม่ขึ้นกับช่วงเวลาอัตโนมัติ
-    $st = $db->prepare("SELECT * FROM renewals WHERE status = 'active' AND removed_at IS NULL AND (reminded_for IS NULL OR reminded_for <> expires_on) AND remind_at IS NOT NULL AND remind_at <> '' AND remind_at <= ? LIMIT 40");
-    $st->execute([(new DateTime('now', new DateTimeZone('Asia/Bangkok')))->format('Y-m-d H:i')]);
-    $due = array_merge($due, $st->fetchAll());
-    {
-        foreach ($due as $r) {
-            if ($r['reminded_for'] === $r['expires_on'] || !empty($r['removed_at'])) continue;
-            $claim = $db->prepare("UPDATE renewals SET reminded_for = ? WHERE id = ? AND (reminded_for IS NULL OR reminded_for <> ?)");
-            $claim->execute([$r['expires_on'], $r['id'], $r['expires_on']]);
-            if ($claim->rowCount() !== 1) continue;
-            $msg = renew_flex_message([$r]);
-            if ($r['line_user_id'] && $msg && line_push($r['line_user_id'], [$msg])) {
-                $out['reminded']++;
-                renew_log('📨 ส่งการ์ดเตือนแล้ว', ["เมลลูกค้า: {$r['customer_email']}" . ($r['line_name'] !== '' ? " (LINE: {$r['line_name']})" : ''), 'หมดอายุ ' . renew_date_th($r['expires_on'])]);
-                continue;
+    return $recent && $r['expires_on'] <= renew_today((int)renew_num('remind_days'));
+}
+
+// ส่งตอนนี้ได้เลยไหม
+function renew_remind_due($r, $now) {
+    if ($r['reminded_for'] === $r['expires_on'] || !renew_remind_reached($r, $now)) return false;
+    // ตั้งเวลาเอง → ส่งเมื่อถึงเวลา · แต่ถ้าตอนนั้นยังไม่ผูก LINE แล้วเพิ่งมาผูก → ส่งในช่วงเวลาอัตโนมัติ (ไม่เด้งการ์ดทันทีที่ผูก)
+    if (!empty($r['remind_at']) && $r['remind_note_for'] !== $r['expires_on']) return true;
+    return renew_window_open($r, $now);
+}
+
+// ครั้งเดียวหลังอัปเดต: ระบบเดิมติ๊ก "เตือนแล้ว" ทั้งที่ส่งไม่ถึงลูกค้า → ปลดให้ส่งใหม่ (ดูจากบันทึก 📭 ของรอบนั้น ที่ไม่มี 📨 ตามหลัง)
+function renew_fix_old_marks() {
+    $db = renew_db();
+    if ($db->query("SELECT v FROM renew_kv WHERE k = 'remind_fix_v2'")->fetchColumn()) return;
+    $st = $db->prepare("SELECT * FROM renewals WHERE status = 'active' AND removed_at IS NULL AND reminded_for = expires_on AND expires_on >= ?");
+    $st->execute([renew_today(-1)]);
+    $rows = $st->fetchAll();
+    $logs = $rows ? $db->query("SELECT title, body FROM renew_log ORDER BY created_at DESC, id LIMIT 1000")->fetchAll() : [];
+    $n = 0;
+    foreach ($rows as $r) {
+        foreach ($logs as $l) { // ใหม่ → เก่า: เจออันแรกของเมลนี้+วันหมดอายุนี้ = ผลล่าสุด
+            $failed = strpos($l['title'], '📭') === 0;
+            if (!$failed && strpos($l['title'], '📨') !== 0) continue;
+            if (!preg_match('/^เมลลูกค้า: ' . preg_quote($r['customer_email'], '/') . '(?: \(LINE|$)/mu', (string)$l['body'])) continue;
+            if (strpos((string)$l['body'], 'หมดอายุ ' . renew_date_th($r['expires_on'])) === false) continue;
+            if ($failed) {
+                // remind_note_for = ส่งในช่วงเวลาแจ้งเตือนเท่านั้น (รายการที่ตั้งเวลาเองไว้ในอดีตจะได้ไม่เด้งออกทันที)
+                $db->prepare("UPDATE renewals SET reminded_for = NULL, remind_note_for = expires_on WHERE id = ?")->execute([$r['id']]);
+                $n++;
             }
-            $out['unlinked']++;
-            $why = !$r['line_user_id'] ? "ยังไม่ผูกแชท — ส่งรหัส {$r['link_code']} ให้ลูกค้าพิมพ์ในแชท LINE ร้าน"
-                : (renew_settings()['line_token'] === '' ? 'ยังไม่ได้ใส่ Channel access token ในตั้งค่า'
-                : 'LINE ส่งไม่ผ่าน: ' . ($GLOBALS['line_last_error'] ?? '-') . ' (ลูกค้าบล็อก LINE ร้าน หรือโควตาข้อความหมด)');
-            renew_notify_admin('📭 เตือนต่อเมลทาง LINE ไม่ได้', [
-                "เมลลูกค้า: {$r['customer_email']}", ($r['shop_email'] !== '' ? "fam: {$r['shop_email']}" : 'fam: -'), 'หมดอายุ ' . renew_date_th($r['expires_on']), $why,
-            ]);
+            break;
         }
+    }
+    renew_set('remind_fix_v2', (string)time());
+    if ($n) renew_log("🛠️ พบรายการที่เคยส่งเตือนไม่ถึงลูกค้า $n รายการ", ['ระบบจะส่งให้ใหม่ในช่วงเวลาแจ้งเตือนรอบถัดไป']);
+}
+
+// ส่งการ์ดเตือน 1 รายการ → [สำเร็จไหม, ข้อความผิดพลาด, หยุดส่งรายการอื่นด้วยไหม]
+function renew_send_reminder($r) {
+    $db = renew_db();
+    // เลขกำกับการส่ง: ถ้ารอบก่อนส่งถึงแล้วแต่ระบบดับก่อนบันทึก LINE จะไม่ส่งซ้ำ (ตอบ 409)
+    $key = (string)$r['remind_key'];
+    if ($key === '') {
+        $h = bin2hex(random_bytes(16));
+        $key = substr($h, 0, 8) . '-' . substr($h, 8, 4) . '-4' . substr($h, 13, 3) . '-a' . substr($h, 17, 3) . '-' . substr($h, 20, 12);
+        $db->prepare("UPDATE renewals SET remind_key = ? WHERE id = ?")->execute([$key, $r['id']]);
+    }
+    $msg = renew_flex_message([$r]);
+    if ($msg && line_push($r['line_user_id'], [$msg], $key)) {
+        // LINE ตอบสำเร็จแม้ลูกค้าบล็อกร้าน → เช็คโปรไฟล์ซ้ำ (ไม่กินโควตาข้อความ)
+        [$http] = line_api('GET', 'profile/' . rawurlencode($r['line_user_id']));
+        $warn = $http === 404 ? 'ลูกค้าอาจบล็อก LINE ร้านหรือลบเพื่อน (LINE หาโปรไฟล์ไม่เจอ)' : '';
+        $db->prepare("UPDATE renewals SET reminded_for = ?, remind_fails = 0, remind_err = ?, remind_key = '' WHERE id = ?")->execute([$r['expires_on'], $warn, $r['id']]);
+        renew_log('📨 ส่งการ์ดเตือนแล้ว', array_filter(["เมลลูกค้า: {$r['customer_email']}" . ($r['line_name'] !== '' ? " (LINE: {$r['line_name']})" : ''), 'หมดอายุ ' . renew_date_th($r['expires_on']), $warn !== '' ? '⚠️ ' . $warn : '']));
+        return [true, $warn, false];
+    }
+    $http = (int)($GLOBALS['line_last_http'] ?? 0);
+    $raw = (string)($GLOBALS['line_last_error'] ?? '');
+    $stop = false;
+    if (renew_settings()['line_token'] === '') { $err = 'ยังไม่ได้ใส่ Channel access token ในตั้งค่า'; $stop = true; }
+    elseif ($http === 401 || $http === 403) { $err = 'Channel access token ผิดหรือหมดอายุ (' . $raw . ')'; $stop = true; }
+    elseif ($http === 429 && stripos($raw, 'monthly') !== false) { $err = 'โควตาข้อความ LINE ของเดือนนี้หมดแล้ว'; $stop = true; }
+    elseif ($http === 429) { $err = 'LINE ให้ส่งช้าลง (' . $raw . ')'; $stop = true; }
+    elseif ($http === 0) $err = 'ติดต่อ LINE ไม่ได้ชั่วคราว';
+    else $err = 'LINE ตอบว่า ' . $raw;
+    $err = mb_substr($err, 0, 250);
+    $db->prepare("UPDATE renewals SET remind_fails = remind_fails + 1, remind_err = ? WHERE id = ?")->execute([$err, $r['id']]);
+    return [false, $err, $stop];
+}
+
+function renew_sweep() {
+    ignore_user_abort(true); // cron-job.org ตัดสายก่อน ก็ทำต่อให้จบ
+    @set_time_limit(120);
+    $t0 = microtime(true);
+    $db = renew_db();
+    $out = ['reminded' => 0, 'failed' => 0, 'unlinked' => 0, 'waiting' => 0, 'lapsed' => 0, 'expired_qr' => 0];
+    $now = new DateTime('now', new DateTimeZone('Asia/Bangkok'));
+    $in_window = renew_in_remind_window($now);
+    renew_fix_old_marks();
+
+    // 1) ใกล้หมด → เตือนครั้งเดียวต่อรอบ · ส่งช่วงเวลาที่แอดมินตั้ง หรือวัน-เวลาที่กำหนดเองรายคน
+    //    ติ๊ก "เตือนแล้ว" เฉพาะตอนที่ LINE รับข้อความแล้วจริง ๆ · ส่งไม่ผ่าน → ลองใหม่เอง
+    $st = $db->query("SELECT * FROM renewals WHERE status = 'active' AND removed_at IS NULL AND (reminded_for IS NULL OR reminded_for <> expires_on) ORDER BY expires_on, id");
+    $due = array_values(array_filter($st->fetchAll(), function ($r) use ($now) { return renew_remind_due($r, $now); }));
+    $problems = []; // แจ้งแอดมินครั้งเดียวต่อรอบ รวมเป็นข้อความเดียว (ประหยัดโควตา LINE)
+    $stop_err = '';
+    foreach ($due as $r) {
+        if (!$r['line_user_id']) {
+            $out['unlinked']++;
+            if ($r['remind_note_for'] !== $r['expires_on']) {
+                $db->prepare("UPDATE renewals SET remind_note_for = ? WHERE id = ?")->execute([$r['expires_on'], $r['id']]);
+                $problems[] = [$r, "ยังไม่ผูกแชท — ส่งรหัส {$r['link_code']} ให้ลูกค้าพิมพ์ในแชท LINE ร้าน"];
+            }
+            continue;
+        }
+        if ($stop_err !== '') { // ปัญหาเดียวกันทั้งร้าน (โควตาหมด / token ผิด) → ไม่ต้องยิงต่อ
+            $out['failed']++;
+            $db->prepare("UPDATE renewals SET remind_err = ? WHERE id = ?")->execute([$stop_err, $r['id']]);
+            if ((string)$r['remind_err'] === '') $problems[] = [$r, $stop_err];
+            continue;
+        }
+        $fails = (int)$r['remind_fails'];
+        $wait = $fails === 0 ? 120 : ($fails < 4 ? 600 : 6 * 3600);
+        if (time() - (int)$r['remind_try_at'] < $wait || microtime(true) - $t0 > 45) { $out['waiting']++; continue; } // ที่เหลือส่งต่อรอบ cron ถัดไป
+        $claim = $db->prepare("UPDATE renewals SET remind_try_at = ? WHERE id = ? AND remind_try_at = ?"); // cron ซ้อนกัน → ส่งแค่ตัวเดียว
+        $claim->execute([time(), $r['id'], (int)$r['remind_try_at']]);
+        if ($claim->rowCount() !== 1) continue;
+        try {
+            [$ok, $err, $stop] = renew_send_reminder($r);
+        } catch (Throwable $e) { // รายการเดียวพัง ต้องไม่ทำให้คนอื่นไม่ได้รับ
+            error_log('[renew] remind ' . $r['id'] . ': ' . $e->getMessage());
+            [$ok, $err, $stop] = [false, 'ระบบขัดข้อง: ' . mb_substr($e->getMessage(), 0, 150), false];
+            $db->prepare("UPDATE renewals SET remind_fails = remind_fails + 1, remind_err = ? WHERE id = ?")->execute([$err, $r['id']]);
+        }
+        if ($ok) { $out['reminded']++; continue; }
+        $out['failed']++;
+        if ($stop) $stop_err = $err;
+        if ((string)$r['remind_err'] === '') $problems[] = [$r, $err];
+    }
+    if ($problems) {
+        $lines = [];
+        foreach (array_slice($problems, 0, 30) as [$r, $why]) {
+            $lines[] = "เมลลูกค้า: {$r['customer_email']}\nหมดอายุ " . renew_date_th($r['expires_on']) . ($r['shop_email'] !== '' ? " · fam: {$r['shop_email']}" : '') . "\n$why\n";
+        }
+        if (count($problems) > 30) $lines[] = 'และอีก ' . (count($problems) - 30) . ' ราย';
+        $lines[] = 'ดูทั้งหมด: หลังบ้าน → ต่อเมล → ตัวกรอง "เตือนไม่ได้"';
+        renew_notify_admin('📭 เตือนต่อเมลทาง LINE ไม่ได้ ' . count($problems) . ' ราย', $lines);
     }
 
     // 2) เลยกำหนดต่อแล้ว ยังไม่ต่อ → บอกแอดมินให้ลบเมลออกจาก fam (ครั้งเดียวต่อรอบ · ส่งช่วงเวลาเดียวกับการเตือน)
-    $grace = (int)renew_num('grace_days');
-    $st = $db->prepare("SELECT * FROM renewals WHERE status = 'active' AND removed_at IS NULL AND expires_on < ? LIMIT 40");
-    $st->execute([renew_today(-$grace)]);
-    foreach ($in_window ? $st->fetchAll() : [] as $r) { // นอกช่วงเวลา → ไม่แจ้ง (รอช่วงเวลาถัดไป)
-        if ($r['lapsed_for'] === $r['expires_on']) continue;
-        $claim = $db->prepare("UPDATE renewals SET lapsed_for = ? WHERE id = ? AND (lapsed_for IS NULL OR lapsed_for <> ?)");
-        $claim->execute([$r['expires_on'], $r['id'], $r['expires_on']]);
-        if ($claim->rowCount() !== 1) continue;
-        $out['lapsed']++;
-        renew_notify_admin('⌛ เลยกำหนดต่อแล้ว ลูกค้ายังไม่ต่อ — ลบเมลออกได้', [
-            "เมลลูกค้า: {$r['customer_email']}", ($r['shop_email'] !== '' ? "fam: {$r['shop_email']}" : 'fam: -'),
-            'หมดเมื่อ ' . renew_date_th($r['expires_on']) . ' · กำหนดต่อ ' . renew_date_th(renew_deadline($r)),
-            'ลบเมลลูกค้าออกจาก fam แล้วกด "ลบเมลแล้ว" ในหลังบ้าน (ถ้ามาต่อทีหลังคิด +' . renew_baht(renew_num('removed_fee')) . ')',
-        ]);
+    $lapsed = [];
+    if ($in_window) { // นอกช่วงเวลา → ไม่แจ้ง (รอช่วงเวลาถัดไป)
+        $st = $db->prepare("SELECT * FROM renewals WHERE status = 'active' AND removed_at IS NULL AND expires_on < ? AND (lapsed_for IS NULL OR lapsed_for <> expires_on) ORDER BY expires_on, id LIMIT 30");
+        $st->execute([renew_today(-(int)renew_num('grace_days'))]);
+        foreach ($st->fetchAll() as $r) {
+            $claim = $db->prepare("UPDATE renewals SET lapsed_for = ? WHERE id = ? AND (lapsed_for IS NULL OR lapsed_for <> ?)");
+            $claim->execute([$r['expires_on'], $r['id'], $r['expires_on']]);
+            if ($claim->rowCount() === 1) $lapsed[] = $r;
+        }
+    }
+    if ($lapsed) {
+        $out['lapsed'] = count($lapsed);
+        $lines = array_map(function ($r) {
+            return "เมลลูกค้า: {$r['customer_email']}\n" . ($r['shop_email'] !== '' ? "fam: {$r['shop_email']}" : 'fam: -')
+                . "\nหมดเมื่อ " . renew_date_th($r['expires_on']) . ' · กำหนดต่อ ' . renew_date_th(renew_deadline($r)) . "\n";
+        }, $lapsed);
+        $lines[] = 'ลบเมลลูกค้าออกจาก fam แล้วกด "ลบเมลแล้ว" ในหลังบ้าน (ถ้ามาต่อทีหลังคิด +' . renew_baht(renew_num('removed_fee')) . ')';
+        renew_notify_admin('⌛ เลยกำหนดต่อแล้ว ลูกค้ายังไม่ต่อ — ลบเมลออกได้ ' . count($lapsed) . ' ราย', $lines);
     }
 
     // 3) รูปสลิปเก่า (เกิน 30 วัน) ลบออกจากฐานข้อมูล

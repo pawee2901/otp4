@@ -694,20 +694,60 @@ function apply_netflix_6digit_policy($emails) {
     return $emails;
 }
 
+// =========================================================================
+// 2.3 จำกัดจำนวนครั้งที่รับรหัส (ตั้งรายอีเมลในหน้า Admin · ดู otp_quota.php)
+// =========================================================================
+require_once __DIR__ . '/otp_quota.php';
+
+function quota_full_response($q) {
+    echo json_encode(['success' => false, 'quota_full' => true, 'quota' => $q, 'message' => otp_quota_full_msg($q)]);
+    exit;
+}
+
+// ครบจำนวนแล้ว → ไม่ต้องเปิดกล่องเมล
+try {
+    $quota_now = otp_quota_get($email);
+} catch (Throwable $e) {
+    error_log('[otp_quota] ' . $e->getMessage());
+    $quota_now = null; // ระบบนับใช้ไม่ได้ชั่วคราว → ให้ลูกค้ารับรหัสได้ตามปกติ
+}
+if ($quota_now && $quota_now['used'] >= $quota_now['limit']) quota_full_response($quota_now);
+
+// ส่งผลที่เจอกลับหน้าเว็บ (ทุกช่องทางใช้ตัวนี้ตัวเดียว) + นับจำนวนครั้ง
+function send_found_emails($emails) {
+    global $app_name, $email, $quota_now;
+    $emails = apply_netflix_6digit_policy($emails);
+    $out = ['success' => true, 'app_name' => $app_name, 'email' => $email];
+    if ($quota_now) {
+        $emails = array_slice(array_values($emails), 0, 1); // จำกัดจำนวน → ให้เฉพาะฉบับล่าสุด (1 ครั้ง = 1 รหัส)
+        $out['quota'] = $quota_now;
+        if (empty($emails[0]['blocked'])) { // รหัสที่แอดมินปิดไว้ ลูกค้าไม่ได้เห็น → ไม่นับ
+            $u = null;
+            try {
+                $u = otp_quota_use($email, $app_name, $emails[0]);
+            } catch (Throwable $e) {
+                error_log('[otp_quota] ' . $e->getMessage());
+            }
+            if ($u && $u['full']) quota_full_response($u['quota']);
+            if ($u) $out['quota'] = $u['quota'];
+        }
+    }
+    $out['emails'] = $emails;
+    echo json_encode($out);
+    exit;
+}
+
 // โหมดทดลองในเครื่องเท่านั้น (OTP_LOCAL=1): อีเมล @demo.local ตอบรหัสปลอมให้เห็นหน้าตาผลลัพธ์ — บนเว็บจริงไม่มีผล
 if (getenv('OTP_LOCAL') && substr(strtolower($email), -11) === '@demo.local') {
     $demo_code = $is_netflix_request ? '482913' : '7351';
+    if (preg_match('/^\d{4,6}$/', (string)($_POST['demo_code'] ?? ''))) $demo_code = $_POST['demo_code']; // จำลองว่ามีรหัสใหม่เข้ามา
     $demo_html = '<div style="font-family:sans-serif;padding:24px"><h2>' . htmlspecialchars($app_name) . '</h2><p>Your verification code is</p><h1>' . $demo_code . '</h1><p>(อีเมลทดลอง)</p></div>';
     $dt_demo = new DateTime('now', new DateTimeZone('Asia/Bangkok'));
-    echo json_encode([
-        'success' => true, 'app_name' => $app_name, 'email' => $email,
-        'emails'  => apply_netflix_6digit_policy([[
+    send_found_emails([[
             'subject' => "รหัสยืนยัน $app_name (ทดลอง)", 'from' => "$app_name <no-reply@demo.local>",
             'time' => $dt_demo->format('j') . ' ตุลาคม เวลา ' . $dt_demo->format('H:i') . ' น.',
             'timestamp' => time(), 'otp' => $demo_code, 'ref' => '', 'html_body' => $demo_html
-        ]])
-    ]);
-    exit;
+    ]]);
 }
 
 // =========================================================================
@@ -735,13 +775,7 @@ if ($direct_ms_account) {
     $ms_found = scan_ms_graph_account($config_data, $config_path, $direct_ms_account, $app_name, $allowed_otp_digits);
     if (!empty($ms_found)) {
         usort($ms_found, function($a, $b) { return ($b['timestamp'] ?? 0) - ($a['timestamp'] ?? 0); });
-        echo json_encode([
-            'success'  => true,
-            'app_name' => $app_name,
-            'email'    => $email,
-            'emails'   => apply_netflix_6digit_policy($ms_found)
-        ]);
-        exit;
+        send_found_emails($ms_found);
     }
 
     $ms_err = $GLOBALS['ms_graph_last_error'] ?? null;
@@ -782,13 +816,7 @@ if ($direct_imap_account) {
     $direct_found = scan_imap_account($direct_imap_account, true, $app_name, $lower_email, $allowed_otp_digits);
     if (!empty($direct_found)) {
         usort($direct_found, function($a, $b) { return ($b['timestamp'] ?? 0) - ($a['timestamp'] ?? 0); });
-        echo json_encode([
-            'success'  => true,
-            'app_name' => $app_name,
-            'email'    => $email,
-            'emails'   => apply_netflix_6digit_policy($direct_found)
-        ]);
-        exit;
+        send_found_emails($direct_found);
     }
     // ถ้ายังไม่เจอในช่องทางลัด ปล่อยผ่านไปลองบัญชีกลาง Gmail อื่นๆ ต่อด้านล่าง (ไม่ต้องผ่าน Maily Space/Cloud Run เพราะเป็นอีเมล Gmail)
 }
@@ -804,13 +832,7 @@ if ($is_gmail_domain) {
     $gmail_results = run_gmail_imap_fallback($config_data, $direct_imap_account, $app_name, $lower_email, $allowed_otp_digits);
 
     if (!empty($gmail_results)) {
-        echo json_encode([
-            'success'  => true,
-            'app_name' => $app_name,
-            'email'    => $email,
-            'emails'   => apply_netflix_6digit_policy($gmail_results)
-        ]);
-        exit;
+        send_found_emails($gmail_results);
     }
 
     echo json_encode([
@@ -988,13 +1010,7 @@ foreach ($maily_accounts_to_check as $target_maily_email) {
 
 // หากพบข้อมูลผ่าน Maily Space ให้ส่งผลลัพธ์กลับทันที
 if (!empty($maily_found_mails)) {
-    echo json_encode([
-        'success' => true,
-        'app_name' => $app_name,
-        'email' => $email,
-        'emails' => apply_netflix_6digit_policy($maily_found_mails)
-    ]);
-    exit;
+    send_found_emails($maily_found_mails);
 }
 
 // หากผู้ใช้ค้นหาด้วยอีเมลที่เป็นโดเมน Maily Space โดยตรงแล้วไม่พบข้อมูล ให้คืนค่าแจ้งเตือน
@@ -1059,13 +1075,7 @@ if ($cr_http_code === 200 && $cr_response) {
 }
 
 if (!empty($cloud_run_found)) {
-    echo json_encode([
-        'success'  => true,
-        'app_name' => $app_name,
-        'email'    => $email,
-        'emails'   => apply_netflix_6digit_policy($cloud_run_found)
-    ]);
-    exit;
+    send_found_emails($cloud_run_found);
 }
 
 // -------------------------------------------------------------------------
@@ -1082,10 +1092,4 @@ if (empty($matching_mails)) {
     exit;
 }
 
-echo json_encode([
-    'success'  => true,
-    'app_name' => $app_name,
-    'email'    => $email,
-    'emails'   => apply_netflix_6digit_policy($matching_mails)
-]);
-exit;
+send_found_emails($matching_mails);

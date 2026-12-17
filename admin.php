@@ -3,6 +3,7 @@ session_start();
 
 // การตั้งค่าทั้งหมดเก็บใน MySQL ผ่าน config_store.php (เดิมเก็บเป็นไฟล์ config.json)
 require_once __DIR__ . '/config_store.php';
+require_once __DIR__ . '/otp_quota.php';
 $config_path = __DIR__ . '/config.json'; // เก็บชื่อตัวแปรไว้เผื่อโค้ดจุดอื่นอ้างอิง (ไม่ได้ใช้อ่าน/เขียนไฟล์แล้ว)
 
 try {
@@ -226,6 +227,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $id = isset($_POST['id']) ? trim($_POST['id']) : '';
 
         if (!empty($id) && isset($config['imap_emails']) && is_array($config['imap_emails'])) {
+            foreach ($config['imap_emails'] as $item) {
+                if ($item['id'] !== $id && $item['email'] !== $id) continue;
+                try { otp_quota_delete($item['email']); } catch (Throwable $e) { error_log('[otp_quota] ' . $e->getMessage()); }
+            }
             $config['imap_emails'] = array_values(array_filter($config['imap_emails'], function($item) use ($id) {
                 return $item['id'] !== $id && $item['email'] !== $id;
             }));
@@ -328,6 +333,64 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } else {
             http_response_code(400);
             echo json_encode(['success' => false, 'message' => 'บันทึกไม่สำเร็จ']);
+        }
+        exit;
+    }
+
+    // --- Action: จำกัดจำนวนครั้งที่รับ OTP (อีเมลเดียวหรือหลายอีเมล · 0 = ไม่จำกัด) ---
+    if ($action === 'set_otp_limit') {
+        header('Content-Type: application/json');
+        $ids = isset($_POST['ids']) && is_array($_POST['ids']) ? array_map('strval', $_POST['ids']) : [];
+        $max = preg_match('/^\d{1,4}$/', (string)($_POST['max_count'] ?? '')) ? (int)$_POST['max_count'] : -1;
+        $period = (string)($_POST['period'] ?? '');
+        if (!$ids || $max < 0 || !isset(OTP_PERIODS[$period])) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'กรุณาใส่จำนวนครั้ง 0–9999 ค่ะ (0 = ไม่จำกัด)']);
+            exit;
+        }
+        try {
+            $n = 0;
+            foreach (($config['imap_emails'] ?? []) as $item) {
+                if (!in_array((string)($item['id'] ?? ''), $ids, true)) continue;
+                otp_quota_set($item['email'], $max, $period);
+                $n++;
+            }
+            echo json_encode(['success' => $n > 0, 'message' => $n === 0 ? 'ไม่พบอีเมลนี้' : ($max === 0 ? "ยกเลิกการจำกัดแล้ว $n อีเมล" : "จำกัดรับ OTP $max ครั้ง ให้ $n อีเมลแล้ว")]);
+        } catch (Throwable $e) {
+            error_log('[otp_quota] ' . $e->getMessage());
+            http_response_code(500);
+            echo json_encode(['success' => false, 'message' => 'บันทึกไม่สำเร็จ ลองใหม่อีกครั้งค่ะ']);
+        }
+        exit;
+    }
+
+    // --- Action: รี OTP = นับครั้งใหม่จาก 0 (+ เปลี่ยนรหัส 4 หลักใหม่ แบบเว็บเช่า) ---
+    if ($action === 'reset_otp_quota') {
+        header('Content-Type: application/json');
+        $id = isset($_POST['id']) ? trim($_POST['id']) : '';
+        $found = null;
+        foreach (($config['imap_emails'] ?? []) as $idx => $item) {
+            if ((string)($item['id'] ?? '') === $id) { $found = $idx; break; }
+        }
+        if ($found === null) {
+            http_response_code(404);
+            echo json_encode(['success' => false, 'message' => 'ไม่พบอีเมลนี้']);
+            exit;
+        }
+        $pin = (string)($config['imap_emails'][$found]['access_pin'] ?? '');
+        try {
+            if (($_POST['new_pin'] ?? '') === '1') {
+                $old = $pin;
+                do { $pin = str_pad((string)random_int(0, 9999), 4, '0', STR_PAD_LEFT); } while ($pin === $old);
+                $config['imap_emails'][$found]['access_pin'] = $pin;
+                if (!save_config($config)) throw new RuntimeException('save_config failed');
+            }
+            otp_quota_reset($config['imap_emails'][$found]['email']);
+            echo json_encode(['success' => true, 'message' => 'รี OTP แล้ว นับใหม่จาก 0', 'pin' => $pin]);
+        } catch (Throwable $e) {
+            error_log('[otp_quota] ' . $e->getMessage());
+            http_response_code(500);
+            echo json_encode(['success' => false, 'message' => 'รี OTP ไม่สำเร็จ ลองใหม่อีกครั้งค่ะ']);
         }
         exit;
     }
@@ -870,6 +933,12 @@ function admin_email_type($item) {
 }
 
 function render_admin_email_card($item, $app_options, $is_ms) {
+    static $quotas = null;
+    if ($quotas === null) {
+        try { $quotas = otp_quota_all(); } catch (Throwable $e) { error_log('[otp_quota] ' . $e->getMessage()); $quotas = []; }
+    }
+    $quota = $quotas[strtolower($item['email'] ?? '')] ?? null;
+    $quota_full = $quota && $quota['used'] >= $quota['limit'];
     $id      = htmlspecialchars($item['id'] ?? '');
     $email   = htmlspecialchars($item['email'] ?? '');
     $active  = isset($item['active']) ? (bool)$item['active'] : true;
@@ -920,6 +989,19 @@ function render_admin_email_card($item, $app_options, $is_ms) {
                     class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg border <?php echo $pin !== '' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-500 text-white border-rose-500 hover:bg-rose-600'; ?>">
                 <i class="fa-solid fa-key"></i><span><?php echo $pin !== '' ? 'รหัส ' . htmlspecialchars($pin) : 'ตั้งรหัส 4 หลัก'; ?></span>
             </button>
+            <button type="button" onclick="openOtpLimit(['<?php echo $id; ?>'], '<?php echo $email; ?>', <?php echo (int)($quota['limit'] ?? 0); ?>, '<?php echo $quota['period'] ?? 'total'; ?>')" title="จำกัดจำนวนครั้งที่ลูกค้ารับรหัส OTP ของอีเมลนี้ได้"
+                    class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg border <?php echo $quota_full ? 'bg-rose-50 text-rose-700 border-rose-200' : ($quota ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-white text-gray-500 border-gray-200'); ?>">
+                <i class="fa-solid <?php echo $quota_full ? 'fa-lock' : 'fa-gauge'; ?>"></i><span><?php
+                    if (!$quota) echo 'OTP ไม่จำกัด';
+                    else echo ($quota_full ? 'ครบแล้ว ' : 'OTP ') . $quota['used'] . '/' . $quota['limit'] . ($quota['period'] === 'total' ? '' : ' ' . OTP_PERIODS[$quota['period']]);
+                ?></span>
+            </button>
+            <?php if ($quota): ?>
+            <button type="button" onclick="openOtpReset('<?php echo $id; ?>', '<?php echo $email; ?>', <?php echo $quota['used']; ?>, <?php echo $quota['limit']; ?>)" title="นับครั้งใหม่จาก 0 ให้ลูกค้ารับรหัสได้อีก"
+                    class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white">
+                <i class="fa-solid fa-rotate"></i><span>รี OTP</span>
+            </button>
+            <?php endif; ?>
             <select onchange="setEmailApp('<?php echo $id; ?>', this.value)" title="หมวดของอีเมลนี้ (ใช้แยกดูอีเมลตามแอป)"
                     class="text-[10px] font-bold px-2 py-1 rounded-lg border border-gray-200 bg-white text-gray-600 outline-none max-w-[140px]">
                 <?php foreach ($app_options as $opt_id => $opt_name): ?>
@@ -1786,6 +1868,7 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
                    class="w-28 px-3 py-2 rounded-xl border border-pink-200 bg-pink-50/50 text-sm font-bold tracking-[0.3em] text-center text-pink-700 outline-none focus:ring-2 focus:ring-pink-300">
             <button type="button" onclick="document.getElementById('bulkPinInput').value=String(Math.floor(Math.random()*10000)).padStart(4,'0')" title="สุ่มรหัส" class="w-9 h-9 rounded-xl bg-gray-50 border border-gray-200 text-gray-500"><i class="fa-solid fa-shuffle"></i></button>
             <button type="button" onclick="applyBulkPin()" class="px-3 py-2 bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs rounded-xl">ตั้งรหัสให้ทั้งหมด</button>
+            <button type="button" onclick="openOtpLimit(selectedEmailIds(), selectedEmailIds().length + ' อีเมลที่เลือก', 0, 'total')" class="px-3 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs rounded-xl">จำกัด OTP</button>
             <button type="button" onclick="clearBulkSelection()" title="ยกเลิกการเลือก" class="w-9 h-9 rounded-xl text-gray-400 hover:bg-gray-100"><i class="fa-solid fa-xmark"></i></button>
         </div>
     </div>
@@ -1810,6 +1893,57 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
             <div class="flex gap-2">
                 <button type="button" onclick="closePinModal()" class="flex-1 py-2.5 text-xs font-semibold text-gray-600 hover:bg-gray-100 rounded-xl">ยกเลิก</button>
                 <button type="button" onclick="savePinModal()" class="flex-1 py-2.5 bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs rounded-xl">บันทึก</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- MODAL: จำกัดจำนวนครั้งที่รับ OTP -->
+    <div id="otpLimitModal" class="hidden fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" onclick="if(event.target===this)this.classList.add('hidden')">
+        <div class="bg-white w-full max-w-xs rounded-3xl shadow-xl p-6 space-y-4">
+            <div class="text-center">
+                <h3 class="text-sm font-extrabold text-gray-900">จำกัดการรับ OTP</h3>
+                <p id="otpLimitEmail" class="text-[11px] text-gray-400 break-all"></p>
+            </div>
+            <label class="block space-y-1"><span class="text-[11px] font-bold text-gray-600">รับรหัสได้กี่ครั้ง (0 = ไม่จำกัด)</span>
+                <input type="number" id="otpLimitCount" min="0" max="9999" onkeydown="if(event.key==='Enter') saveOtpLimit()" class="w-full px-4 py-3 rounded-2xl border border-amber-200 bg-amber-50/50 text-2xl font-extrabold text-center text-amber-700 outline-none focus:ring-2 focus:ring-amber-400"></label>
+            <label class="block space-y-1"><span class="text-[11px] font-bold text-gray-600">นับแบบไหน</span>
+                <select id="otpLimitPeriod" class="w-full px-3 py-2.5 rounded-xl border border-gray-200 text-xs font-bold text-gray-700 outline-none">
+                    <option value="total">ครบแล้วล็อก จนกว่าแอดมินกดรี OTP</option>
+                    <option value="day">ต่อวัน (เริ่มใหม่เที่ยงคืน)</option>
+                    <option value="month">ต่อเดือน (เริ่มใหม่วันที่ 1)</option>
+                </select></label>
+            <p class="text-[10px] text-gray-400 leading-relaxed">นับเฉพาะตอนที่ลูกค้าได้รหัสใหม่ · ค้นแล้วไม่เจอ หรือเจอรหัสเดิม ไม่นับ · ถ้าหลายคนใช้อีเมลเดียวกัน จะนับรวมกัน</p>
+            <div class="flex gap-2">
+                <button type="button" onclick="document.getElementById('otpLimitModal').classList.add('hidden')" class="flex-1 py-2.5 text-xs font-semibold text-gray-600 hover:bg-gray-100 rounded-xl">ยกเลิก</button>
+                <button type="button" onclick="saveOtpLimit()" class="flex-1 py-2.5 bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs rounded-xl">บันทึก</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- MODAL: รี OTP -->
+    <div id="otpResetModal" class="hidden fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+        <div class="bg-white w-full max-w-xs rounded-3xl shadow-xl p-6 space-y-4 text-center">
+            <div>
+                <h3 class="text-sm font-extrabold text-gray-900">รี OTP</h3>
+                <p id="otpResetEmail" class="text-[11px] text-gray-400 break-all"></p>
+            </div>
+            <div id="otpResetAsk" class="space-y-4">
+                <p class="text-xs text-gray-600">นับครั้งใหม่ <b id="otpResetFrom"></b> → <b id="otpResetTo" class="text-emerald-600"></b></p>
+                <label class="flex items-start gap-2 text-left text-[11px] text-gray-600 bg-gray-50 rounded-xl p-3 cursor-pointer">
+                    <input type="checkbox" id="otpResetPin" checked class="mt-0.5 accent-purple-600">
+                    <span><b>เปลี่ยนรหัส 4 หลักใหม่ด้วย</b><br>รหัสเดิมจะใช้ไม่ได้ ต้องส่งรหัสใหม่ให้ลูกค้า</span></label>
+                <div class="flex gap-2">
+                    <button type="button" onclick="document.getElementById('otpResetModal').classList.add('hidden')" class="flex-1 py-2.5 text-xs font-semibold text-gray-600 hover:bg-gray-100 rounded-xl">ยกเลิก</button>
+                    <button type="button" id="otpResetGo" onclick="doOtpReset()" class="flex-1 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-white font-bold text-xs rounded-xl"><i class="fa-solid fa-rotate mr-1"></i>รี OTP</button>
+                </div>
+            </div>
+            <div id="otpResetDone" class="hidden space-y-4">
+                <p class="text-xs font-bold text-emerald-600">รี OTP แล้ว ลูกค้ารับรหัสได้อีกครั้ง</p>
+                <div><p id="otpResetPinLabel" class="text-[11px] text-gray-500"></p><p id="otpResetNewPin" class="text-3xl font-extrabold tracking-[0.3em] text-pink-700"></p></div>
+                <div class="flex gap-2">
+                    <button type="button" onclick="copyOtpReset()" class="flex-1 py-2.5 border border-purple-200 bg-purple-50 text-purple-700 font-bold text-xs rounded-xl"><i class="fa-regular fa-copy mr-1"></i>คัดลอกส่งลูกค้า</button>
+                    <button type="button" onclick="window.location.reload()" class="flex-1 py-2.5 bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs rounded-xl">เสร็จ</button>
+                </div>
             </div>
         </div>
     </div>
@@ -2030,6 +2164,72 @@ $admin_app_options = admin_app_options($config['apps'] ?? []);
             } catch (err) {
                 alert('เกิดข้อผิดพลาดในการเชื่อมต่อ');
             }
+        }
+
+        // --- จำกัดจำนวนครั้งที่รับ OTP / รี OTP ---
+        let otpLimitIds = [];
+        let otpResetId = '';
+        async function postOtpAction(action, formData) {
+            try {
+                const res = await fetch('admin.php?action=' + action, { method: 'POST', body: formData });
+                const data = await res.json();
+                if (data.success) return data;
+                alert(data.message || 'บันทึกไม่สำเร็จ');
+            } catch (err) {
+                alert('เกิดข้อผิดพลาดในการเชื่อมต่อ');
+            }
+            return null;
+        }
+        function openOtpLimit(ids, label, count, period) {
+            if (!ids.length) return;
+            otpLimitIds = ids;
+            document.getElementById('otpLimitEmail').innerText = label;
+            document.getElementById('otpLimitCount').value = count || (ids.length > 1 ? '' : 0);
+            document.getElementById('otpLimitPeriod').value = period;
+            document.getElementById('otpLimitModal').classList.remove('hidden');
+            setTimeout(() => document.getElementById('otpLimitCount').select(), 50);
+        }
+        async function saveOtpLimit() {
+            const count = document.getElementById('otpLimitCount').value.trim();
+            if (!/^\d{1,4}$/.test(count)) { alert('กรุณาใส่จำนวนครั้ง (0 = ไม่จำกัด)'); return; }
+            const formData = new FormData();
+            otpLimitIds.forEach(id => formData.append('ids[]', id));
+            formData.append('max_count', count);
+            formData.append('period', document.getElementById('otpLimitPeriod').value);
+            const data = await postOtpAction('set_otp_limit', formData);
+            if (!data) return;
+            document.getElementById('otpLimitModal').classList.add('hidden');
+            showNotification(data.message);
+            setTimeout(() => window.location.reload(), 600);
+        }
+        function openOtpReset(id, email, used, limit) {
+            otpResetId = id;
+            document.getElementById('otpResetEmail').innerText = email;
+            document.getElementById('otpResetFrom').innerText = `${used}/${limit}`;
+            document.getElementById('otpResetTo').innerText = `0/${limit}`;
+            document.getElementById('otpResetPin').checked = true;
+            document.getElementById('otpResetAsk').classList.remove('hidden');
+            document.getElementById('otpResetDone').classList.add('hidden');
+            document.getElementById('otpResetModal').classList.remove('hidden');
+        }
+        async function doOtpReset() {
+            const btn = document.getElementById('otpResetGo');
+            const newPin = document.getElementById('otpResetPin').checked;
+            const formData = new FormData();
+            formData.append('id', otpResetId);
+            formData.append('new_pin', newPin ? '1' : '0');
+            btn.disabled = true;
+            const data = await postOtpAction('reset_otp_quota', formData);
+            btn.disabled = false;
+            if (!data) return;
+            document.getElementById('otpResetPinLabel').innerText = newPin ? 'รหัส 4 หลักใหม่' : 'รหัส 4 หลักเดิม';
+            document.getElementById('otpResetNewPin').innerText = data.pin || '-';
+            document.getElementById('otpResetAsk').classList.add('hidden');
+            document.getElementById('otpResetDone').classList.remove('hidden');
+        }
+        function copyOtpReset() {
+            const text = `อีเมล: ${document.getElementById('otpResetEmail').innerText}\nรหัส 4 หลัก: ${document.getElementById('otpResetNewPin').innerText}`;
+            navigator.clipboard.writeText(text).then(() => showNotification('คัดลอกแล้ว'), () => prompt('คัดลอกข้อความนี้', text));
         }
 
         // --- ติ๊กเลือกหลายอีเมลแล้วตั้งรหัสเดียวกัน ---

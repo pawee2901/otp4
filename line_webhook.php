@@ -258,7 +258,7 @@ function renew_handle_event($ev) {
         }
         $name = renew_contact_name($uid);
         if (!$r['line_user_id']) {
-            renew_db()->prepare("UPDATE renewals SET line_user_id = ?, line_name = ?, updated_at = ? WHERE id = ? AND line_user_id IS NULL")
+            renew_db()->prepare("UPDATE renewals SET line_user_id = ?, line_name = ?, remind_try_at = 0, remind_fails = 0, remind_err = '', remind_key = '', updated_at = ? WHERE id = ? AND line_user_id IS NULL")
                 ->execute([$uid, $name, time(), $r['id']]);
             renew_notify_admin('🔗 ลูกค้าผูกแชทต่อเมลแล้ว', ["LINE: $name พิมพ์รหัส $code", "เมลลูกค้า: {$r['customer_email']}",
                 'ถ้าชื่อ LINE ไม่ตรงกับเจ้าของเมล → หลังบ้าน → ต่อเมล → ยกเลิกการผูก']);

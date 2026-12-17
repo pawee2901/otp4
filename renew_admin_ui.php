@@ -18,6 +18,7 @@
                    class="flex-1 px-4 py-2 rounded-xl border border-gray-200 text-xs focus:ring-2 focus:ring-purple-600 outline-none">
         </div>
         <div class="flex items-center gap-2"><h3 class="text-sm font-extrabold text-gray-900">รายชื่อ (<span id="renewActiveCount">0</span>)</h3></div>
+        <div id="renewRemindStat" class="text-[11px] text-gray-600 bg-gray-50 border border-gray-100 rounded-xl px-3 py-2 space-y-0.5"></div>
         <div class="flex flex-wrap gap-1.5" id="renewFilters"></div>
         <div class="flex flex-wrap gap-1.5" id="renewViews"></div>
         <div id="renewList" class="space-y-2"><div class="py-8 text-center text-gray-400 text-xs"><i class="fa-solid fa-circle-notch fa-spin mr-1"></i> กำลังโหลด...</div></div>
@@ -230,11 +231,40 @@
         } catch (e) { alert('เกิดข้อผิดพลาดเครือข่าย'); return null; }
     }
 
+    // รอบนี้เตือนถึงลูกค้าแล้วหรือยัง: sent / fail (ส่งไม่ผ่าน) / unlinked (ยังไม่ผูก LINE) / wait (ถึงรอบแล้ว รอส่ง) / '' = ยังไม่ถึงรอบ
+    function renewRemindState(r) {
+        if (r.status !== 'active' || r.removed) return '';
+        if (r.reminded) return 'sent';
+        if (!r.remind_reached) return '';
+        if (!r.line_linked) return 'unlinked';
+        return r.remind_err ? 'fail' : 'wait';
+    }
+    const renewNotReached = r => ['fail', 'unlinked'].includes(renewRemindState(r)) || (renewRemindState(r) === 'sent' && !!r.remind_err);
+
+    let renewLineQuota; // undefined = ยังไม่ถาม · null = อ่านไม่ได้
+    async function loadRenewQuota() {
+        try {
+            const j = await (await fetch('admin.php?action=renew_line_quota', { method: 'POST' })).json();
+            renewLineQuota = j.quota || null;
+        } catch (e) { renewLineQuota = null; }
+        renderRenewStat();
+    }
+    function renderRenewStat() {
+        const n = { sent: 0, wait: 0, fail: 0, unlinked: 0 };
+        RENEW.renewals.forEach(r => { const s = renewRemindState(r); if (s) n[s]++; });
+        const q = renewLineQuota;
+        const full = q && q.limit !== null && q.used >= q.limit;
+        document.getElementById('renewRemindStat').innerHTML = `
+            <div><b>การแจ้งเตือนรอบนี้:</b> ส่งแล้ว <b class="text-sky-700">${n.sent}</b> · รอส่ง <b>${n.wait}</b> · ส่งไม่ผ่าน <b class="${n.fail ? 'text-rose-600' : ''}">${n.fail}</b> · ยังไม่ผูก LINE <b class="${n.unlinked ? 'text-amber-700' : ''}">${n.unlinked}</b></div>
+            ${q ? `<div class="${full ? 'text-rose-600 font-bold' : ''}">ข้อความ LINE เดือนนี้: ใช้ไป <b>${q.used.toLocaleString()}</b>${q.limit === null ? ' (ไม่จำกัด)' : ` / ${q.limit.toLocaleString()} ข้อความ`}${full ? ' — หมดแล้ว ระบบส่งเตือนไม่ได้จนกว่าจะขึ้นเดือนใหม่หรืออัปแพ็กเกจ LINE OA' : ''}</div>` : ''}`;
+    }
+
     async function loadRenew() {
         const j = await renewAction('renew_data', {}, false);
         if (!j) return;
         RENEW = j;
         renderRenewAll();
+        if (renewLineQuota === undefined && j.settings.line_token_set) { renewLineQuota = null; loadRenewQuota(); }
     }
 
     function renewCopy(text) {
@@ -369,6 +399,7 @@
         document.getElementById('renewAdminCode2').innerText = s.admin_code;
         document.getElementById('renewAdmins').innerText = s.admins.length ? 'รับแจ้งเตือน: ' + s.admins.join(', ') : 'ยังไม่มีแอดมินรับแจ้งเตือนทาง LINE';
 
+        renderRenewStat();
         renderRenewList();
         renderRenewMsgs();
         renderRenewFams();
@@ -393,6 +424,7 @@
         ['soon', 'ใกล้หมด', r => r.status === 'active' && !r.removed && r.fee === 0 && r.left <= RENEW.settings.remind_days],
         ['late', 'เลยกำหนด / ลบแล้ว', r => r.status === 'active' && (r.removed || r.fee > 0)],
         ['unlinked', 'ยังไม่ผูก LINE', r => r.status === 'active' && !r.line_linked],
+        ['noremind', 'เตือนไม่ได้', r => renewNotReached(r)],
         ['off', 'เลิกต่อ', r => r.status !== 'active'],
         ['all', 'ทั้งหมด', () => true],
     ];
@@ -475,7 +507,10 @@
                     <span class="text-gray-600 font-bold"><i class="fa-regular fa-calendar mr-0.5"></i>หมด ${rEsc(r.expires_th)}</span>
                     ${line}
                     ${r.reminded ? '<span class="text-sky-600 font-bold"><i class="fa-solid fa-paper-plane"></i> เตือนแล้ว</span>' : ''}
-                    ${!r.reminded && r.status === 'active' && !r.removed && r.next_remind_th ? `<span class="text-purple-700 font-bold"><i class="fa-regular fa-bell"></i> จะเตือน ${rEsc(r.next_remind_th)}</span>` : ''}
+                    ${r.reminded && r.remind_err && !r.removed ? `<span class="text-amber-700 font-bold">⚠️ ${rEsc(r.remind_err)}</span>` : ''}
+                    ${renewRemindState(r) === 'fail' ? `<span class="text-rose-600 font-bold"><i class="fa-solid fa-triangle-exclamation"></i> ส่งเตือนไม่ผ่าน: ${rEsc(r.remind_err)}</span>` : ''}
+                    ${renewRemindState(r) === 'unlinked' ? '<span class="text-amber-700 font-bold"><i class="fa-solid fa-triangle-exclamation"></i> ถึงรอบเตือนแล้ว แต่ส่งไม่ได้เพราะยังไม่ผูก LINE</span>' : ''}
+                    ${renewRemindState(r) !== 'unlinked' && !r.reminded && r.status === 'active' && !r.removed && r.next_remind_th ? `<span class="text-purple-700 font-bold"><i class="fa-regular fa-bell"></i> จะเตือน ${rEsc(r.next_remind_th)}</span>` : ''}
                     ${r.pending !== null && !r.slip_sent ? `<span class="text-purple-700 font-bold"><i class="fa-solid fa-qrcode"></i> รอจ่าย ${rBaht(r.pending)}</span>` : ''}
                     ${r.renewed ? `<span class="text-gray-400">ต่อแล้ว ${r.renewed} ครั้ง</span>` : ''}
                     ${r.note ? `<span class="text-gray-400 break-all">· ${rEsc(r.note)}</span>` : ''}

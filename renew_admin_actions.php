@@ -44,6 +44,7 @@ try {
         foreach ($db->query("SELECT email FROM renew_fams")->fetchAll(PDO::FETCH_COLUMN) as $fe) {
             $fams[strtolower($fe)] = ['email' => $fe, 'members' => [], 'saved' => true];
         }
+        $now_th = new DateTime('now', new DateTimeZone('Asia/Bangkok'));
         foreach ($rows as $r) {
             $fee = renew_fee($r);
             $list[] = [
@@ -55,6 +56,8 @@ try {
                 'note' => $r['note'], 'status' => $r['status'], 'removed' => !empty($r['removed_at']),
                 'reminded' => $r['reminded_for'] === $r['expires_on'], 'remind_at' => (string)($r['remind_at'] ?? ''),
                 'next_remind_th' => renew_next_remind_th($r),
+                // ถึงรอบเตือนแล้วแต่ลูกค้ายังไม่ได้รับ + เหตุผล (แสดงในรายการ / ตัวกรอง "เตือนไม่ได้")
+                'remind_reached' => renew_remind_reached($r, $now_th), 'remind_fails' => (int)$r['remind_fails'], 'remind_err' => (string)$r['remind_err'],
                 'remind_at_th' => !empty($r['remind_at']) ? renew_date_th(substr($r['remind_at'], 0, 10)) . ' ' . substr($r['remind_at'], 11, 5) . ' น.' : '', 'renewed' => (int)$r['renewed_count'],
                 'pending' => isset($pending[$r['id']]) ? (float)$pending[$r['id']]['amount'] : null,
                 'pay_id' => $pending[$r['id']]['id'] ?? null,
@@ -111,6 +114,11 @@ try {
         ]);
     }
 
+    // ---------- โควตาข้อความ LINE ของเดือนนี้ (ถาม LINE ตรง ๆ) ----------
+    if ($action === 'renew_line_quota') {
+        renew_out(['success' => true, 'quota' => renew_settings()['line_token'] === '' ? null : line_quota()]);
+    }
+
     // ---------- เพิ่ม/แก้ไข ลูกค้าต่อเมล ----------
     if ($action === 'renew_save') {
         $id = renew_post('id');
@@ -145,6 +153,9 @@ try {
                           reminded_for = ?, lapsed_for = ? WHERE id = ?")
                ->execute([$email, $fam, $pkg, $exp, $note, $remind_at !== '' ? $remind_at : null, time(),
                           $reset_remind ? null : $r['reminded_for'], $r['expires_on'] !== $exp ? null : $r['lapsed_for'], $id]);
+            if ($reset_remind || $line_uid !== (string)($r['line_user_id'] ?? '')) {
+                $db->prepare("UPDATE renewals SET " . RENEW_REMIND_RESET . " WHERE id = ?")->execute([$id]);
+            }
             if ($line_uid !== (string)($r['line_user_id'] ?? '')) {
                 if ($line_uid !== '') {
                     $db->prepare("UPDATE renewals SET line_user_id = ?, line_name = ? WHERE id = ?")->execute([$line_uid, $line_name, $id]);
@@ -210,10 +221,10 @@ try {
         if ($action === 'renew_remind') {
             if (!$r['line_user_id']) renew_fail('ลูกค้ายังไม่ได้ผูกแชท LINE — ส่งรหัส ' . $r['link_code'] . ' ให้ลูกค้าก่อน');
             if (renew_settings()['line_token'] === '') renew_fail('ยังไม่ได้ใส่ Channel access token ของ LINE');
-            $msg = renew_flex_message([$r]);
-            if (!line_push($r['line_user_id'], [$msg])) renew_fail('ส่ง LINE ไม่สำเร็จ (ลูกค้าอาจบล็อก LINE ร้าน)');
-            $db->prepare("UPDATE renewals SET reminded_for = ? WHERE id = ?")->execute([$r['expires_on'], $r['id']]);
-            renew_out(['success' => true, 'message' => 'ส่งการ์ดเตือนทาง LINE แล้ว']);
+            $r['remind_key'] = ''; // กดส่งเอง = ตั้งใจส่งอีกครั้ง
+            [$ok, $note] = renew_send_reminder($r);
+            if (!$ok) renew_fail('ส่งไม่สำเร็จ — ' . $note);
+            renew_out(['success' => true, 'message' => 'ส่งการ์ดเตือนทาง LINE แล้ว' . ($note !== '' ? ' · ⚠️ ' . $note : '')]);
         }
     }
 
@@ -374,8 +385,13 @@ try {
         if (isset($_POST['slip2go_url']) && renew_post('slip2go_url') !== '' && !preg_match('#^https://#i', renew_post('slip2go_url'))) {
             renew_fail('Slip2Go API URL ต้องขึ้นต้นด้วย https://');
         }
+        $cur = renew_settings();
+        if ((isset($_POST['remind_time']) && renew_post('remind_time') !== $cur['remind_time']) || (isset($_POST['remind_days']) && (float)renew_post('remind_days') !== (float)$cur['remind_days'])) {
+            renew_set('remind_cfg_at', (string)time()); // เพิ่งเปลี่ยนเวลา → ไม่ตามส่งของเวลาที่ผ่านไปแล้ว
+        }
         foreach ($plain as $k) if (isset($_POST[$k])) renew_set($k, mb_substr(renew_post($k), 0, 300));
         foreach ($secret as $k) if (renew_post($k) !== '') renew_set($k, renew_post($k));
+        if (renew_post('line_token') !== '') $db->exec("UPDATE renewals SET remind_try_at = 0, remind_fails = 0 WHERE remind_fails > 0"); // ใส่ token ใหม่ → ลองส่งใหม่ได้เลย
         foreach ($nums as $k => [$lo, $hi]) {
             if (!isset($_POST[$k])) continue;
             $v = (float)renew_post($k);
